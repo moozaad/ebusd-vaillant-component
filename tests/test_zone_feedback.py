@@ -162,6 +162,53 @@ async def test_passive_schedules_arrive_in_either_order(hass, entry, mqtt_client
     assert not any("Timer_" in c.args[0] for c in mqtt_client_mock.publish.call_args_list)
 
 
+async def test_three_periods_with_gaps_and_reduced_counts(hass, entry, mqtt_client_mock):
+    await send(
+        hass,
+        Z1RoomTemp=19,
+        Z1OpMode="auto",
+        Z2RoomTemp=20,
+        Z2OpMode="auto",
+        HwcTempDesired=50,
+        HwcOpMode="auto",
+    )
+    for prefix, suffix in (("Z1", "zone_1"), ("Z2", "zone_2"), ("Hwc", "hot_water")):
+        timer = f"{prefix}Timer_"
+        periods = [
+            slot("06:00", "09:00", 19.5),
+            slot("12:00", "14:00", 21),
+            slot("17:00", "22:00", 20.5),
+        ]
+        if prefix == "Hwc":
+            for period in periods:
+                period.pop("slottemp")
+        await send(
+            hass,
+            **{
+                timer + "Monday2": periods[2],
+                timer + "Monday0": periods[0],
+                timer + "Timeslots": counts(3, 0, 0, 0, 0, 0, 0),
+            },
+        )
+        entity = find(hass, "sensor", suffix + "_time_program").entity_id
+        assert hass.states.get(entity).attributes["schedule"]["monday"] is None
+        await send(hass, **{timer + "Monday1": periods[1]})
+        schedule = hass.states.get(entity).attributes["schedule"]
+        assert len(schedule["monday"]) == 3
+        now = datetime(2026, 12, 14, 14, tzinfo=ZoneInfo("Europe/London"))
+        assert evaluate(schedule, now) == ("inactive", None, "2026-12-14T17:00:00+00:00")
+        state, current, change = evaluate(schedule, now.replace(hour=17))
+        assert state == "active" and change == "2026-12-14T22:00:00+00:00"
+        assert current.get("temperature") == (None if prefix == "Hwc" else 20.5)
+        await send(hass, **{timer + "Timeslots": counts(1, 0, 0, 0, 0, 0, 0)})
+        assert hass.states.get(entity).attributes["schedule"]["monday"] == schedule["monday"][:1]
+        await send(hass, **{timer + "Timeslots": counts(3, 0, 0, 0, 0, 0, 0)})
+        assert hass.states.get(entity).attributes["schedule"]["monday"] is None
+        await send(hass, **{timer + "Monday1": periods[1], timer + "Monday2": periods[2]})
+        assert hass.states.get(entity).attributes["schedule"] == schedule
+    assert not any("Timer_" in c.args[0] for c in mqtt_client_mock.publish.call_args_list)
+
+
 def test_schedule_boundaries_and_missing_data():
     now = datetime(2026, 12, 13, 22, 0, tzinfo=ZoneInfo("Europe/London"))
     msgs = {

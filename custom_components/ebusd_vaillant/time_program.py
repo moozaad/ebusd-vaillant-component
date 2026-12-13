@@ -52,6 +52,23 @@ def _slot(payload: Any, heating: bool) -> Slot | None:
     return slot
 
 
+def _count(counts: Any, index: int) -> int | None:
+    value = _value(counts, f"slotcount_{index}" if index else "slotcount", index)
+    return int(value) if str(value) in {"0", "1", "2", "3"} else None
+
+
+def discard_removed_slots(messages: dict[str, Any], timer: str) -> None:
+    """Prevent a later count increase from reviving a removed period."""
+    prefix = timer.rsplit("_", 1)[0]
+    if not re.fullmatch(r"(?:Z[0-9]+|Hwc)Timer", prefix):
+        return
+    for i, day in enumerate(DAYS):
+        count = _count(messages[timer], i)
+        if count is not None:
+            for index in range(count, 3):
+                messages.pop(f"{prefix}_{day}{index}", None)
+
+
 def weekly_schedule(messages: dict[str, Any], timer: str) -> Schedule:
     """Require all advertised slots. A missing day differs from a known empty day."""
     prefix = timer.rsplit("_", 1)[0]
@@ -59,11 +76,11 @@ def weekly_schedule(messages: dict[str, Any], timer: str) -> Schedule:
     schedule: Schedule = {}
     for i, day in enumerate(DAYS):
         schedule[day.lower()] = None
-        count = _value(counts, f"slotcount_{i}" if i else "slotcount", i)
-        if str(count) not in {"0", "1", "2", "3"}:
+        count = _count(counts, i)
+        if count is None:
             continue
         slots = []
-        for index in range(int(count)):
+        for index in range(count):
             slot = _slot(messages.get(f"{prefix}_{day}{index}"), prefix.startswith("Z"))
             if slot is None or (slots and slots[-1]["end"] > slot["start"]):
                 break

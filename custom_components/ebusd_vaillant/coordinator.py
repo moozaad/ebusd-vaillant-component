@@ -46,6 +46,7 @@ from .discovery import (
     discover_manufacturer,
     discovery_candidate_topics,
 )
+from .time_program import discard_removed_slots
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -355,6 +356,8 @@ class EbusdCoordinator:
             return  # unchanged  -  skip re-analysis
 
         device_msgs[msg_name] = payload
+        if msg_name.endswith(("Timer_Timeslots", "Timer_Timeframes")):
+            discard_removed_slots(device_msgs, msg_name)
         for dev, prefixes, notify in tuple(self._observers):
             if device == dev and msg_name.startswith(prefixes):
                 notify()

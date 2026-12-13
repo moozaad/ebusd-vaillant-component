@@ -156,6 +156,9 @@ and compressor operation are independent. Attributes include `schedule`,
 `current_slot` and `next_change` with a timezone offset. An empty day has zero
 slots. A day with missing or invalid data is unknown and stops prediction.
 If the decoder publishes only slot 0, days with multiple slots remain unknown.
+With all three periods available the sensor follows gaps between windows.
+Reducing the count discards removed periods. If the count increases again,
+the sensor waits for those periods to be published again.
 
 Some configurations use the same unnumbered weekday topic for a legacy B524
 writer and others for an indexed B555 writer. Their payloads differ. This
