@@ -31,6 +31,9 @@ class DiscoveredClimate:
     name: str
     mode: TopicConfig
     hvac_modes: list[str]
+    zone: int
+    timer: str | None = None
+    zone_readbacks: tuple[str, ...] = ()
     current_temperature: TopicConfig | None = None
     target_temperature: TopicConfig | None = None
     target_temperature_high: TopicConfig | None = None
@@ -136,6 +139,7 @@ class DiscoveredWaterHeater:
     name: str
     mode: TopicConfig
     target_temperature: TopicConfig
+    timer: str | None = None
     current_temperature: TopicConfig | None = None
     operation_modes: list[str] = field(default_factory=lambda: ["auto", "day", "off"])
     sf_mode: TopicConfig | None = None
@@ -506,6 +510,7 @@ _ROLE_PATTERNS: dict[str, list[str]] = {
         "z{n}OpModeCooling",
     ],
     "zone_room_temp": ["Z{n}RoomTemp", "z{n}RoomTemp"],
+    "zone_readbacks": ["Z{n}Status", "Z{n}ActualRoomTempDesired"],
     "zone_room_humidity": ["Z{n}RoomHumidity", "z{n}RoomHumidity"],
     "zone_cooling_start": [
         "CoolingStartDate",
@@ -657,6 +662,13 @@ def _topic_config(
     return TopicConfig(read_topic=read, field=field, write_topic=write, write_key=write_key)
 
 
+def _timer(msgs: dict[str, Any], prefix: str) -> str | None:
+    # B555 is often passive. Never prime missing days or optional slots.
+    return next(
+        (key for key in (prefix + "_Timeslots", prefix + "_Timeframes") if key in msgs), None
+    )
+
+
 def _analyze(
     by_device: dict[str, dict[str, Any]],
     prefix: str,
@@ -738,6 +750,7 @@ def _analyze(
                 DiscoveredWaterHeater(
                     device_id=device_id,
                     key=f"{device_id}_hwc",
+                    timer=_timer(msgs, "HwcTimer"),
                     name=f"{display_name} Hot Water",
                     mode=_topic_config(
                         prefix, device_id, hwc_op_key, _infer_field(msgs[hwc_op_key])
@@ -1024,6 +1037,13 @@ def _analyze(
                 DiscoveredClimate(
                     device_id=device_id,
                     key=f"{device_id}_zone{zone}",
+                    zone=zone,
+                    timer=_timer(msgs, f"Z{zone}Timer"),
+                    zone_readbacks=tuple(
+                        f"{prefix}/{device_id}/{key}"
+                        for pattern in _ROLE_PATTERNS["zone_readbacks"]
+                        if (key := pattern.format(n=zone)) in msgs
+                    ),
                     name=f"{display_name} Zone {zone}",
                     mode=_topic_config(prefix, device_id, op_key, _infer_field(msgs[op_key])),
                     hvac_modes=hvac_modes,

@@ -42,8 +42,32 @@ def test_candidates_cover_all_discovered_messages():
     for name in ONLY_REQUESTED_BY_CANDIDATES:
         assert name in topics
     assert "Z2OpMode" in topics
+    assert "Z2Status" in topics and "Z2ActualRoomTempDesired" in topics
+    assert "Z3Status" not in topics and "Z3ActualRoomTempDesired" not in topics
     assert "Z3OpMode" not in topics
     assert len(topics) == len(set(topics))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_zone_readbacks_primed_only_after_discovery(hass, mqtt_mock, enabled):
+    entry = await _setup(hass, {CONF_PRIME_VALUES: enabled})
+    for name, value in (
+        ("Z1RoomTemp", 20),
+        ("Z1OpMode", "auto"),
+        ("Z1Status", "auto"),
+        ("Z1ActualRoomTempDesired", 19),
+    ):
+        async_fire_mqtt_message(hass, f"ebusd/basv/{name}", json.dumps({"value": {"value": value}}))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        if name == "Z1OpMode":
+            assert ("ebusd/basv/Z1Status/get", "?1") not in _publishes(mqtt_mock)
+    calls = _publishes(mqtt_mock)
+    for key in ("Z1Status", "Z1ActualRoomTempDesired"):
+        assert (("ebusd/basv/" + key + "/get", "") in calls) == enabled
+        assert (("ebusd/basv/" + key + "/get", "?1") in calls) == enabled
+    assert not any("Timer_" in topic or topic.endswith("/set") for topic, _ in calls)
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_first_message_reads_every_candidate_once(hass, mqtt_mock):
