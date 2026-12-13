@@ -58,7 +58,8 @@ def _entity_sig(e: DiscoveredClimate | DiscoveredWaterHeater | DiscoveredSensor)
     if isinstance(e, DiscoveredClimate):
         return (
             e.name,
-            e.timer,
+            e.timer is not None,
+            e.zone_readbacks,
             e.has_quick_veto,
             e.target_temperature is not None,
             e.target_temperature_high is not None,
@@ -75,7 +76,7 @@ def _entity_sig(e: DiscoveredClimate | DiscoveredWaterHeater | DiscoveredSensor)
     if isinstance(e, DiscoveredWaterHeater):
         return (
             e.name,
-            e.timer,
+            e.timer is not None,
             e.holiday_start is not None,
             e.holiday_end is not None,
             e.holiday_start_time is not None,
@@ -100,7 +101,8 @@ class EbusdCoordinator:
         self._entry = entry
         self._by_device: dict[str, dict[str, Any]] = {}
         self._listeners: list[Listener] = []
-        self._observers: list[tuple[str, tuple[str, ...], Callable[[], None]]] = []
+        self._observers: list[Callable[[str, str], None]] = []
+        self._live_timers: set[tuple[str, str]] = set()
         self._known_entity_sigs: frozenset[tuple] = frozenset()
         self._unsub: Callable | None = None
         self._bg_tasks: list[Task] = []
@@ -218,12 +220,25 @@ class EbusdCoordinator:
         return _get(payload, topic_cfg.field)
 
     def observe(
-        self, device: str, prefixes: tuple[str, ...], notify: Callable[[], None]
+        self,
+        device: str,
+        names: tuple[str, ...],
+        notify: Callable[[], None],
+        *,
+        prefix: bool = False,
     ) -> Callable[[], None]:
-        """Watch passive messages in the existing cache, including late arrivals."""
-        item = (device, prefixes, notify)
-        self._observers.append(item)
-        return lambda: self._observers.remove(item)
+        """Watch exact message names, or a timer family when explicitly requested."""
+
+        def observe_message(source: str, name: str) -> None:
+            if source == device and (name.startswith(names) if prefix else name in names):
+                notify()
+
+        def unsubscribe() -> None:
+            if observe_message in self._observers:
+                self._observers.remove(observe_message)
+
+        self._observers.append(observe_message)
+        return unsubscribe
 
     def zone_value(self, config: DiscoveredClimate, field: str) -> Any:
         payload = self._by_device.get(config.device_id, {}).get(f"Z{config.zone}{field}")
@@ -232,7 +247,18 @@ class EbusdCoordinator:
     def zone_status(self, config: DiscoveredClimate) -> str | None:
         """Only recognised zone states override legacy date-based detection."""
         value = str(self.zone_value(config, "Status")).lower()
-        if value in {"auto", "veto", "ventilation", "holidayaway", "load", "off"}:
+        if value in {
+            "auto",
+            "veto",
+            "ventilation",
+            "holidayaway",
+            "load",
+            "off",
+            "party",
+            "onedayaway",
+            "onedayathome",
+            "holidayathome",
+        }:
             return value
         return None
 
@@ -285,6 +311,7 @@ class EbusdCoordinator:
                     entity.run_data_status,
                 ]
             else:  # DiscoveredClimate
+                topics.update(entity.zone_readbacks)
                 topic_attrs = [
                     entity.mode,
                     entity.current_temperature,
@@ -352,15 +379,23 @@ class EbusdCoordinator:
             payload = msg.payload
 
         device_msgs = self._by_device.setdefault(device, {})
-        if device_msgs.get(msg_name) == payload:
-            return  # unchanged  -  skip re-analysis
-
-        device_msgs[msg_name] = payload
+        unchanged = msg_name in device_msgs and device_msgs[msg_name] == payload
         if msg_name.endswith(("Timer_Timeslots", "Timer_Timeframes")):
-            discard_removed_slots(device_msgs, msg_name)
-        for dev, prefixes, notify in tuple(self._observers):
-            if device == dev and msg_name.startswith(prefixes):
-                notify()
+            # Live counts supersede retained aliases. A repeated count still
+            # invalidates any out-of-range slots received since the last sweep.
+            timer, suffix = msg_name.rsplit("_", 1)
+            if msg.retain and (device, timer) in self._live_timers:
+                return
+            if not msg.retain:
+                self._live_timers.add((device, timer))
+            other = "Timeframes" if suffix == "Timeslots" else "Timeslots"
+            device_msgs.pop(f"{timer}_{other}", None)
+            discard_removed_slots(device_msgs, msg_name, payload)
+        if unchanged:
+            return
+        device_msgs[msg_name] = payload
+        for observe_message in tuple(self._observers):
+            observe_message(device, msg_name)
         entities = _analyze(
             self._by_device,
             self._prefix,

@@ -74,12 +74,46 @@ async def test_status_before_discovery_and_after_cancellation(hass, entry, mqtt_
     await send(hass, Z1Status="ventilation", Z1ActualRoomTempDesired=0)
     zone = find(hass, "climate", "zone_1")
     assert zone.attributes["zone_status"] == "ventilation"
+    assert zone.attributes["hvac_action"] == "idle"
     assert zone.attributes.get("temperature") is None
     assert zone.attributes["preset_mode"] == "none"
     assert find(hass, "switch", "zone_1_away_mode").state == "off"
     await send(hass, Z1Status="auto", Z1ActualRoomTempDesired=19, Z1ManualTemp=22)
     assert find(hass, "climate", "zone_1").attributes["temperature"] == 19
     assert not any(c.args[0].endswith("/set") for c in mqtt_client_mock.publish.call_args_list)
+
+
+async def test_zone_status_observers(hass, entry):
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    seen = []
+    cancel = coordinator.observe("basv", ("Z1Status",), lambda: seen.append(True))
+    await send(
+        hass,
+        Z1StatusExtra="auto",
+        Z1OpMode="auto",
+        Z1RoomTemp=19,
+        Z1QuickVetoDuration=3,
+        Z1Timer_Timeslots=counts(*[0] * 7),
+    )
+    assert not seen
+    await send(
+        hass,
+        Z1Status="off",
+        Z1OpMode="auto",
+        Z1QuickVetoEndDate="01.01.2099",
+        Z1QuickVetoEndTime="12:00:00",
+    )
+    assert find(hass, "climate", "zone_1").attributes["hvac_action"] == "idle"
+    cancel()
+    cancel()
+    for status in ("party", "onedayaway", "onedayathome", "holidayathome"):
+        await send(hass, Z1Status=status)
+        attrs = find(hass, "climate", "zone_1").attributes
+        assert attrs["zone_status"] == status and attrs["preset_mode"] == "none"
+        assert find(hass, "switch", "zone_1_quick_veto").state == "off"
+    assert seen == [True]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not coordinator._observers
 
 
 async def test_readback_only_and_legacy_fallback(hass, entry, mqtt_client_mock):
@@ -207,6 +241,51 @@ async def test_three_periods_with_gaps_and_reduced_counts(hass, entry, mqtt_clie
         await send(hass, **{timer + "Monday1": periods[1], timer + "Monday2": periods[2]})
         assert hass.states.get(entity).attributes["schedule"] == schedule
     assert not any("Timer_" in c.args[0] for c in mqtt_client_mock.publish.call_args_list)
+
+
+async def test_timer_alias_and_repeated_count(hass, entry):
+    await send(hass, Z1RoomTemp=19, Z1OpMode="auto", Z1Timer_Timeslots=counts(*[0] * 7))
+
+    def monday():
+        return find(hass, "sensor", "zone_1_time_program").attributes["schedule"]["monday"]
+
+    one = counts(1, 0, 0, 0, 0, 0, 0)
+    await send(hass, Z1Timer_Timeframes=one, Z1Timer_Monday0=slot("06:00", "08:00", 19))
+    assert len(monday()) == 1
+    async_fire_mqtt_message(
+        hass, "ebusd/basv/Z1Timer_Timeslots", json.dumps(counts(*[0] * 7)), retain=True
+    )
+    await hass.async_block_till_done()
+    assert len(monday()) == 1
+    await send(hass, Z1Timer_Monday1=slot("12:00", "14:00", 21))
+    await send(hass, Z1Timer_Timeframes=one)
+    await send(hass, Z1Timer_Timeframes=counts(2, 0, 0, 0, 0, 0, 0))
+    assert monday() is None
+    await send(hass, Z1Timer_Monday1=slot("12:00", "14:00", 21))
+    assert len(monday()) == 2
+    await send(hass, Z1Timer_Timeslots=counts(*[0] * 7))
+    assert monday() == []
+
+
+@pytest.mark.parametrize(
+    ("month", "day", "hour", "fold", "start", "end", "state", "change"),
+    [
+        (3, 29, 0, 0, "01:30", "03:00", "inactive", "2026-03-29T02:00:00+01:00"),
+        (3, 29, 0, 0, "01:15", "01:45", "inactive", "2026-04-05T01:15:00+01:00"),
+        (3, 29, 0, 0, "00:00", "01:30", "active", "2026-03-29T02:00:00+01:00"),
+        (10, 25, 1, 0, "01:30", "03:00", "inactive", "2026-10-25T01:30:00+01:00"),
+        (10, 25, 1, 1, "01:30", "03:00", "inactive", "2026-10-25T01:30:00+00:00"),
+        (10, 25, 1, 1, "00:30", "01:30", "active", "2026-10-25T01:30:00+00:00"),
+        (10, 25, 1, 0, "01:10", "02:30", "active", "2026-10-25T01:00:00+00:00"),
+    ],
+)
+def test_clock_changes(month, day, hour, fold, start, end, state, change):
+    now = datetime(2026, month, day, hour, 15, tzinfo=ZoneInfo("Europe/London"), fold=fold)
+    schedule = {d.lower(): [] for d in DAYS}
+    schedule["sunday"] = [{"start": start, "end": end}]
+    actual, _, boundary = evaluate(schedule, now)
+    assert (actual, boundary) == (state, change)
+    assert datetime.fromisoformat(boundary).timestamp() > now.timestamp()
 
 
 def test_schedule_boundaries_and_missing_data():

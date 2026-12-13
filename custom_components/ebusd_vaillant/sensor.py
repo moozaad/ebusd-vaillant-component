@@ -39,7 +39,7 @@ async def async_setup_entry(
                 key = f"{e.key}_time_program"
                 if key not in seen:
                     seen.add(key)
-                    new.append(EbusdTimeProgramSensor(coordinator, e))
+                    new.append(EbusdTimeProgramSensor(coordinator, e, e.timer))
         if new:
             async_add_entities(new)
 
@@ -57,26 +57,30 @@ class EbusdTimeProgramSensor(SensorEntity):
     _attr_options = ["active", "inactive"]
 
     def __init__(
-        self, coordinator: EbusdCoordinator, config: DiscoveredClimate | DiscoveredWaterHeater
+        self,
+        coordinator: EbusdCoordinator,
+        config: DiscoveredClimate | DiscoveredWaterHeater,
+        timer: str,
     ) -> None:
         self._coordinator = coordinator
         self._device = config.device_id
         self._attr_extra_state_attributes = {}
-        assert config.timer is not None
-        self._prefix = config.timer.rsplit("_", 1)[0]
+        self._prefix = timer.rsplit("_", 1)[0]
         self._attr_device_info = build_device_info(config)
         self._attr_unique_id = f"ebusd_{config.key}_time_program"
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
-            self._coordinator.observe(self._device, (self._prefix + "_",), self._refresh)
+            self._coordinator.observe(
+                self._device, (self._prefix + "_",), self._refresh, prefix=True
+            )
         )
         self.async_on_remove(async_track_time_change(self.hass, self._tick, second=0))
         self._refresh()
 
     @callback
     def _refresh(self) -> None:
-        messages = self._coordinator.mqtt_values[self._device]
+        messages = self._coordinator.mqtt_values.get(self._device, {})
         timer = self._prefix + "_Timeslots"
         if timer not in messages:
             timer = self._prefix + "_Timeframes"

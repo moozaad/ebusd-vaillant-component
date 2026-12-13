@@ -33,6 +33,7 @@ class DiscoveredClimate:
     hvac_modes: list[str]
     zone: int
     timer: str | None = None
+    zone_readbacks: tuple[str, ...] = ()
     current_temperature: TopicConfig | None = None
     target_temperature: TopicConfig | None = None
     target_temperature_high: TopicConfig | None = None
@@ -509,6 +510,7 @@ _ROLE_PATTERNS: dict[str, list[str]] = {
         "z{n}OpModeCooling",
     ],
     "zone_room_temp": ["Z{n}RoomTemp", "z{n}RoomTemp"],
+    "zone_readbacks": ["Z{n}Status", "Z{n}ActualRoomTempDesired"],
     "zone_room_humidity": ["Z{n}RoomHumidity", "z{n}RoomHumidity"],
     "zone_cooling_start": [
         "CoolingStartDate",
@@ -1037,6 +1039,11 @@ def _analyze(
                     key=f"{device_id}_zone{zone}",
                     zone=zone,
                     timer=_timer(msgs, f"Z{zone}Timer"),
+                    zone_readbacks=tuple(
+                        f"{prefix}/{device_id}/{key}"
+                        for pattern in _ROLE_PATTERNS["zone_readbacks"]
+                        if (key := pattern.format(n=zone)) in msgs
+                    ),
                     name=f"{display_name} Zone {zone}",
                     mode=_topic_config(prefix, device_id, op_key, _infer_field(msgs[op_key])),
                     hvac_modes=hvac_modes,

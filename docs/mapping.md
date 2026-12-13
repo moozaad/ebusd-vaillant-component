@@ -77,6 +77,13 @@ When available, `Z{n}Status` determines both the preset and the zone switches.
 both presets. Ventilation appears as `zone_status: ventilation` with heating
 paused. Controllers without a recognised status retain date-based detection.
 A cancelled veto can leave a future end time and its original duration.
+The additional states `party`, `onedayaway`, `onedayathome` and `holidayathome`
+remain visible as zone status. They do not activate the Boost or holiday switches.
+
+With polling priming enabled, discovery requests each zone's status and
+effective target once. Only topics that respond for a discovered zone get
+polling priority. With priming disabled, these values depend on external
+updates. Both readbacks leave the existing control topics unchanged.
 
 ## Heating zones (Z1-Z4)
 
@@ -159,6 +166,13 @@ If the decoder publishes only slot 0, days with multiple slots remain unknown.
 With all three periods available the sensor follows gaps between windows.
 Reducing the count discards removed periods. If the count increases again,
 the sensor waits for those periods to be published again.
+The latest live count message takes precedence over a retained alias.
+Even a repeated count clears periods outside the advertised range.
+
+Windows follow the Home Assistant local clock. A window skipped entirely by
+the spring clock change never starts. If it spans the jump it can start or end
+at the jump. A repeated hour can enter a window twice. The next change includes
+its UTC offset so the two occurrences are distinguishable.
 
 Some configurations use the same unnumbered weekday topic for a legacy B524
 writer and others for an indexed B555 writer. Their payloads differ. This
