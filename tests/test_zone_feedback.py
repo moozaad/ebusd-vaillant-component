@@ -1,0 +1,186 @@
+"""Zone readbacks and passive heating / DHW time programs."""
+
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+from pytest_homeassistant.common import MockConfigEntry, async_fire_mqtt_message
+
+from custom_components.ebusd_vaillant.const import CONF_COOLING, COOLING_DISABLED, DOMAIN
+from custom_components.ebusd_vaillant.time_program import DAYS, evaluate, weekly_schedule
+
+
+@pytest.fixture
+async def entry(hass, mqtt_mock):
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={"mqtt_prefix": "ebusd"}, options={CONF_COOLING: COOLING_DISABLED}
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    yield entry
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def send(hass, **messages):
+    for name, value in messages.items():
+        if not isinstance(value, dict):
+            value = {"value": {"value": value}}
+        async_fire_mqtt_message(hass, f"ebusd/basv/{name}", json.dumps(value))
+    await hass.async_block_till_done()
+
+
+def find(hass, domain, suffix):
+    (state,) = [s for s in hass.states.async_all(domain) if s.entity_id.endswith(suffix)]
+    return state
+
+
+async def test_status_before_discovery_and_after_cancellation(hass, entry, mqtt_client_mock):
+    await send(
+        hass,
+        Z1Status="auto",
+        Z1ActualRoomTempDesired=19,
+        Z1ManualTemp=20.5,
+        Z1RoomTemp=19,
+        Z1OpMode="auto",
+        Z2RoomTemp=20,
+        Z2OpMode="auto",
+    )
+    await send(hass, Z1QuickVetoDuration=3, Z2QuickVetoDuration=2.5)
+    await send(
+        hass,
+        Z1QuickVetoEndDate="13.12.2099",
+        Z1QuickVetoEndTime="14:59:00",
+        Z1ManualTemp=20.5,
+        Z1OpMode="auto",
+        Z2Status="veto",
+    )
+    zone = find(hass, "climate", "zone_1")
+    assert zone.attributes["temperature"] == 19
+    assert zone.attributes["preset_mode"] == "none"
+    assert find(hass, "switch", "zone_1_quick_veto").state == "off"
+    assert find(hass, "switch", "zone_2_quick_veto").state == "on"
+    assert find(hass, "climate", "zone_2").attributes["preset_mode"] == "boost"
+
+    await send(hass, Z1Status="veto", Z1ActualRoomTempDesired=21.5)
+    assert find(hass, "switch", "zone_1_quick_veto").state == "on"
+    assert find(hass, "climate", "zone_1").attributes["temperature"] == 21.5
+    await send(hass, Z1Status="holidayaway", Z1ActualRoomTempDesired=15)
+    assert find(hass, "switch", "zone_1_away_mode").state == "on"
+    assert find(hass, "switch", "zone_1_quick_veto").state == "off"
+    assert find(hass, "climate", "zone_1").attributes["preset_mode"] == "away"
+    await send(hass, Z1Status="ventilation", Z1ActualRoomTempDesired=0)
+    zone = find(hass, "climate", "zone_1")
+    assert zone.attributes["zone_status"] == "ventilation"
+    assert zone.attributes.get("temperature") is None
+    assert zone.attributes["preset_mode"] == "none"
+    assert find(hass, "switch", "zone_1_away_mode").state == "off"
+    await send(hass, Z1Status="auto", Z1ActualRoomTempDesired=19, Z1ManualTemp=22)
+    assert find(hass, "climate", "zone_1").attributes["temperature"] == 19
+    assert not any(c.args[0].endswith("/set") for c in mqtt_client_mock.publish.call_args_list)
+
+
+async def test_readback_only_and_legacy_fallback(hass, entry, mqtt_client_mock):
+    await send(
+        hass,
+        Z1RoomTemp=20,
+        Z1OpMode="auto",
+        Z1ActualRoomTempDesired=18,
+        Z1QuickVetoTemp=21,
+        Z2RoomTemp=21,
+        Z2OpMode="auto",
+        Z2DayTemp=20,
+    )
+    await send(
+        hass,
+        Z1QuickVetoEndDate="01.01.2099",
+        Z1QuickVetoEndTime="12:00:00",
+        Z2DayTemp=22,
+        Z2ActualRoomTempDesired="nan",
+    )
+    attrs = find(hass, "climate", "zone_1").attributes
+    assert "temperature" not in attrs
+    assert attrs["effective_target_celsius"] == 18
+    assert attrs["preset_mode"] == "boost"
+    assert find(hass, "switch", "zone_1_quick_veto").state == "on"
+    assert find(hass, "climate", "zone_2").attributes["temperature"] == 22
+    await send(hass, Z1Status="auto", Z2ActualRoomTempDesired=18)
+    assert find(hass, "switch", "zone_1_quick_veto").state == "off"
+    zone = find(hass, "climate", "zone_2")
+    assert zone.attributes["temperature"] == 18
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {"entity_id": zone.entity_id, "temperature": 21},
+        blocking=True,
+    )
+    writes = {
+        c.args[0] for c in mqtt_client_mock.publish.call_args_list if c.args[0].endswith("/set")
+    }
+    assert writes == {"ebusd/basv/Z2QuickVetoTemp/set", "ebusd/basv/Z2QuickVetoDuration/set"}
+
+
+def counts(*values):
+    return {f"slotcount_{i}" if i else "slotcount": {"value": v} for i, v in enumerate(values)}
+
+
+def slot(start, end, temp=None):
+    return {"htm_1": {"value": end}, "htm": {"value": start}, "slottemp": {"value": temp}}
+
+
+async def test_passive_schedules_arrive_in_either_order(hass, entry, mqtt_client_mock):
+    await send(hass, Z1RoomTemp=19, Z1OpMode="auto", HwcTempDesired=50, HwcOpMode="auto")
+    await send(hass, Z2Timer_Timeslots=counts(*[1] * 7), Z2RoomTemp=20, Z2OpMode="auto")
+    await send(
+        hass,
+        Z1Timer_Timeslots=counts(*[1] * 7),
+        HwcTimer_Timeframes=counts(*[1] * 7),
+        CcTimer_Timeslots=counts(*[0] * 7),
+    )
+    assert len(hass.states.async_all("sensor")) == 3
+    assert find(hass, "sensor", "zone_1_time_program").state == "unknown"
+    for day in DAYS:
+        await send(
+            hass,
+            **{
+                f"Z1Timer_{day}0": slot("07:00", "22:00", 19),
+                f"Z2Timer_{day}0": slot("08:00", "22:00", 20),
+                f"HwcTimer_{day}0": slot("02:00", "05:30"),
+            },
+        )
+    for zone, target in ((1, 19), (2, 20)):
+        sensor = find(hass, "sensor", f"zone_{zone}_time_program")
+        assert sensor.attributes["schedule"]["sunday"][0]["temperature"] == target
+        assert sensor.attributes["next_change"]
+    water = find(hass, "sensor", "hot_water_time_program")
+    assert water.attributes["schedule"]["monday"] == [{"start": "02:00", "end": "05:30"}]
+    await send(hass, Z1Timer_Timeslots=counts(*[0] * 7), Z2Timer_Timeslots=counts(*[2] * 7))
+    assert find(hass, "sensor", "zone_1_time_program").state == "inactive"
+    assert find(hass, "sensor", "zone_2_time_program").state == "unknown"
+    assert not any("Timer_" in c.args[0] for c in mqtt_client_mock.publish.call_args_list)
+
+
+def test_schedule_boundaries_and_missing_data():
+    now = datetime(2026, 12, 13, 22, 0, tzinfo=ZoneInfo("Europe/London"))
+    msgs = {
+        "Z1Timer_Timeframes": counts(0, 0, 0, 0, 0, 0, 2),
+        "Z1Timer_Sunday0": slot("07:00", "22:00", 19),
+        "Z1Timer_Sunday1": slot("22:00", "24:00", 15),
+    }
+    schedule = weekly_schedule(msgs, "Z1Timer_Timeframes")
+    assert evaluate(schedule, now) == (
+        "active",
+        {"start": "22:00", "end": "24:00", "temperature": 15},
+        "2026-12-14T00:00:00+00:00",
+    )
+    assert evaluate(schedule, now.replace(hour=6))[2] == "2026-12-13T07:00:00+00:00"
+    for bad in [
+        None,
+        slot("22:75", "24:00", 15),
+        slot("21:00", "23:00", 15),
+        slot("22:00", "23:00", "nan"),
+    ]:
+        msgs["Z1Timer_Sunday1"] = bad
+        assert evaluate(weekly_schedule(msgs, "Z1Timer_Timeframes"), now) == (None, None, None)

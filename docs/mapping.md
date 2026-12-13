@@ -72,6 +72,12 @@ Away mode sets a 7-day holiday period starting from today. Boost is triggered
 automatically when a target temperature is set in `auto` mode (writes quick
 veto temperature + 3-hour duration).
 
+When available, `Z{n}Status` determines both the preset and the zone switches.
+`veto` means Boost and `holidayaway` means Away. Other recognised states clear
+both presets. Ventilation appears as `zone_status: ventilation` with heating
+paused. Controllers without a recognised status retain date-based detection.
+A cancelled veto can leave a future end time and its original duration.
+
 ## Heating zones (Z1-Z4)
 
 Climate entities are created for each heating zone that has both a
@@ -85,6 +91,8 @@ Climate entities are created for each heating zone that has both a
 | `Z{n}RoomTemp` | `value.value` | read | Current temperature |
 | `Z{n}RoomHumidity` / `z{n}RoomHumidity` | `value.value` | read | Room humidity sensor |
 | `Z{n}DayTemp` | `value.value` | read/write | Target temperature (or low in range mode) |
+| `Z{n}Status` | `value.value` | read | Current zone state, exposed as `zone_status` |
+| `Z{n}ActualRoomTempDesired` | `value.value` | read | Effective heating target in degrees Celsius |
 | `Z{n}NightTemp` | `value.value` | read/write | Target temperature low |
 | `Z{n}CoolingTemp` | `value.value` | read/write | Target temperature high |
 | `CoolingStartDate` | `day`/`month`/`year` | read/write | Cooling season start |
@@ -124,6 +132,34 @@ adapts:
 | `Z{n}DayTemp` only | Target temperature | Set temp :material-arrow-right: writes `Z{n}QuickVetoTemp` + 3h duration (boost) |
 | `Z{n}DayTemp` + `Z{n}NightTemp` | Target temperature range | High = `DayTemp`, low = `NightTemp`; low change triggers boost |
 | `Z{n}DayTemp` + `Z{n}CoolingTemp` | Target temperature range | High = `CoolingTemp`, low = `DayTemp`; low change triggers boost |
+
+For a single target the effective value takes precedence over the stored day
+or manual target. Off and ventilation suppress the paused target. If the
+controller exposes only readback or uses a range, the effective temperature is
+available as `effective_target_celsius` without enabling extra writes.
+
+## Read-only time programs
+
+The schedule sensor follows the weekly layout proposed in
+[Signalkraft PR 18](https://github.com/signalkraft/ebusd-vaillant-component/pull/18).
+Each discovered zone and hot water device gets a sensor when its count message
+arrives. The sensor uses the existing MQTT cache. It never requests or writes
+schedule messages.
+
+| Topic suffix for `Z{n}Timer` or `HwcTimer` | Fields |
+|---|---|
+| `_Timeslots` or `_Timeframes` | `slotcount` through `slotcount_6`, Monday first |
+| `_Monday0` through `_Sunday2` | `htm`, `htm_1`, plus `slottemp` for heating |
+
+`active` means a scheduled window includes the current local time. Overrides
+and compressor operation are independent. Attributes include `schedule`,
+`current_slot` and `next_change` with a timezone offset. An empty day has zero
+slots. A day with missing or invalid data is unknown and stops prediction.
+If the decoder publishes only slot 0, days with multiple slots remain unknown.
+
+Some configurations use the same unnumbered weekday topic for a legacy B524
+writer and others for an indexed B555 writer. Their payloads differ. This
+component does not provide a schedule editor or assume either writer.
 
 ## Water heater
 

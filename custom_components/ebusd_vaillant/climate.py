@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -85,7 +86,7 @@ async def async_setup_entry(
                     )
                 else:
                     entity = EbusdClimateEntity(
-                        hass, e, away_duration, quick_veto_duration, quick_veto_temp
+                        hass, e, coordinator, away_duration, quick_veto_duration, quick_veto_temp
                     )
                     entities_by_name[e.name] = entity
                     new.append(entity)
@@ -112,12 +113,14 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         self,
         hass: HomeAssistant,
         config: DiscoveredClimate,
+        coordinator: EbusdCoordinator,
         away_duration: int = DEFAULT_AWAY_MODE_DURATION,
         quick_veto_duration: int = DEFAULT_QUICK_VETO_DURATION,
         quick_veto_temp: float = DEFAULT_QUICK_VETO_TEMP,
     ) -> None:
         self.hass = hass
         self._config = config
+        self._coordinator = coordinator
         self._away_duration = away_duration
         self._quick_veto_duration = quick_veto_duration
         self._quick_veto_temp = quick_veto_temp
@@ -163,6 +166,14 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
 
     async def async_added_to_hass(self) -> None:
         register_climate_entity(self.hass, self)
+        zone = f"Z{self._config.zone}"
+        self.async_on_remove(
+            self._coordinator.observe(
+                self._config.device_id,
+                (zone + "Status", zone + "ActualRoomTempDesired"),
+                self._zone_changed,
+            )
+        )
         await self._subscribe(self._config.mode, self._handle_mode)
         if self._config.mode_cooling:
             await self._subscribe(self._config.mode_cooling, self._handle_cooling_mode)
@@ -253,10 +264,46 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         self._unsubscribe.append(unsub)
 
     @callback
+    def _zone_changed(self) -> None:
+        self._attr_hvac_action = self._determine_hvac_action()
+        self.async_write_ha_state()
+
+    def _effective_target(self) -> float | None:
+        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
+            return None
+        value = self._coordinator.zone_value(self._config, "ActualRoomTempDesired")
+        try:
+            target = float(value)
+        except TypeError, ValueError:
+            return None
+        return target if math.isfinite(target) and target > 0 else None
+
+    @property
+    def native_target_temperature(self) -> float | None:
+        # Readback alone must never enable a new write or replace a heat/cool range.
+        if not self._config.target_temperature:
+            return super().native_target_temperature
+        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
+            return None
+        return self._effective_target() or super().native_target_temperature
+
+    target_temperature = native_target_temperature
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | float]:
+        status = self._coordinator.zone_status(self._config)
+        attrs: dict[str, str | float] = {"zone_status": status} if status else {}
+        if not self._config.target_temperature and (target := self._effective_target()) is not None:
+            attrs["effective_target_celsius"] = target
+        return attrs
+
+    @callback
     def _determine_hvac_action(self) -> HVACAction:
         """Derive hvac_action from current mode, run data status, and per-zone Hc{n}Status."""
         if self._attr_hvac_mode == HVACMode.OFF:
             return HVACAction.OFF
+        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
+            return HVACAction.IDLE
 
         global_heating = self._run_data_statuscode in _STAT_HVAC_ACTION_HEATING
         global_cooling = self._run_data_statuscode in _STAT_HVAC_ACTION_COOLING
@@ -372,6 +419,9 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
     def preset_mode(self) -> str | None:
         if not (self._attr_supported_features & ClimateEntityFeature.PRESET_MODE):
             return None
+        status = self._coordinator.zone_status(self._config)
+        if status is not None:
+            return {"veto": PRESET_BOOST, "holidayaway": PRESET_AWAY}.get(status, PRESET_NONE)
         if self._quick_veto_end_date and self._quick_veto_end_time:
             try:
                 veto_end = datetime.strptime(

@@ -42,6 +42,7 @@ from .discovery import (
     TopicConfig,
     _analyze,
     _get,
+    _infer_field,
     discover_manufacturer,
     discovery_candidate_topics,
 )
@@ -56,6 +57,8 @@ def _entity_sig(e: DiscoveredClimate | DiscoveredWaterHeater | DiscoveredSensor)
     if isinstance(e, DiscoveredClimate):
         return (
             e.name,
+            e.timer,
+            e.has_quick_veto,
             e.target_temperature is not None,
             e.target_temperature_high is not None,
             e.target_temperature_low is not None,
@@ -71,6 +74,7 @@ def _entity_sig(e: DiscoveredClimate | DiscoveredWaterHeater | DiscoveredSensor)
     if isinstance(e, DiscoveredWaterHeater):
         return (
             e.name,
+            e.timer,
             e.holiday_start is not None,
             e.holiday_end is not None,
             e.holiday_start_time is not None,
@@ -95,6 +99,7 @@ class EbusdCoordinator:
         self._entry = entry
         self._by_device: dict[str, dict[str, Any]] = {}
         self._listeners: list[Listener] = []
+        self._observers: list[tuple[str, tuple[str, ...], Callable[[], None]]] = []
         self._known_entity_sigs: frozenset[tuple] = frozenset()
         self._unsub: Callable | None = None
         self._bg_tasks: list[Task] = []
@@ -210,6 +215,25 @@ class EbusdCoordinator:
         device, msg = parts[1], parts[2]
         payload = self._by_device.get(device, {}).get(msg)
         return _get(payload, topic_cfg.field)
+
+    def observe(
+        self, device: str, prefixes: tuple[str, ...], notify: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Watch passive messages in the existing cache, including late arrivals."""
+        item = (device, prefixes, notify)
+        self._observers.append(item)
+        return lambda: self._observers.remove(item)
+
+    def zone_value(self, config: DiscoveredClimate, field: str) -> Any:
+        payload = self._by_device.get(config.device_id, {}).get(f"Z{config.zone}{field}")
+        return _get(payload, _infer_field(payload))
+
+    def zone_status(self, config: DiscoveredClimate) -> str | None:
+        """Only recognised zone states override legacy date-based detection."""
+        value = str(self.zone_value(config, "Status")).lower()
+        if value in {"auto", "veto", "ventilation", "holidayaway", "load", "off"}:
+            return value
+        return None
 
     def add_listener(self, listener: Listener) -> None:
         """Register a listener. Fires immediately with current state, then on each new discovery."""
@@ -331,6 +355,9 @@ class EbusdCoordinator:
             return  # unchanged  -  skip re-analysis
 
         device_msgs[msg_name] = payload
+        for dev, prefixes, notify in tuple(self._observers):
+            if device == dev and msg_name.startswith(prefixes):
+                notify()
         entities = _analyze(
             self._by_device,
             self._prefix,

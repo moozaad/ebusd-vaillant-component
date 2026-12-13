@@ -52,13 +52,15 @@ async def async_setup_entry(
             if isinstance(e, DiscoveredClimate):
                 key = f"{e.key}_away_mode"
                 if key not in entities_by_key:
-                    entity = EbusdAwayModeSwitch(hass, e, away_duration)
+                    entity = EbusdAwayModeSwitch(hass, e, coordinator, away_duration)
                     entities_by_key[key] = entity
                     new.append(entity)
                 if e.has_quick_veto:
                     veto_key = f"{e.key}_quick_veto"
                     if veto_key not in entities_by_key:
-                        entity = EbusdQuickVetoSwitch(hass, e, quick_veto_temp, quick_veto_duration)
+                        entity = EbusdQuickVetoSwitch(
+                            hass, e, coordinator, quick_veto_temp, quick_veto_duration
+                        )
                         entities_by_key[veto_key] = entity
                         new.append(entity)
             elif isinstance(e, DiscoveredWaterHeater):
@@ -87,9 +89,16 @@ class EbusdAwayModeSwitch(SwitchEntity):
     _attr_should_poll = False
     _attr_icon = "mdi:airplane-takeoff"
 
-    def __init__(self, hass: HomeAssistant, config: DiscoveredClimate, away_duration: int) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config: DiscoveredClimate,
+        coordinator: EbusdCoordinator,
+        away_duration: int,
+    ) -> None:
         self.hass = hass
         self._config = config
+        self._coordinator = coordinator
         self._away_duration = away_duration
         self._attr_name = "Away Mode"
         self._attr_unique_id = f"ebusd_away_mode_{config.key}"
@@ -99,6 +108,11 @@ class EbusdAwayModeSwitch(SwitchEntity):
         self._unsubscribe: list[Any] = []
 
     async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self._coordinator.observe(
+                self._config.device_id, (f"Z{self._config.zone}Status",), self.async_write_ha_state
+            )
+        )
         if self._config.holiday_start:
             await self._subscribe(self._config.holiday_start, self._handle_holiday_start)
         if self._config.holiday_end:
@@ -133,6 +147,9 @@ class EbusdAwayModeSwitch(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        status = self._coordinator.zone_status(self._config)
+        if status is not None:
+            return status == "holidayaway"
         if not self._holiday_start or not self._holiday_end:
             return False
         try:
@@ -347,12 +364,14 @@ class EbusdQuickVetoSwitch(SwitchEntity):
         self,
         hass: HomeAssistant,
         config: DiscoveredClimate,
+        coordinator: EbusdCoordinator,
         quick_veto_temp: float,
         quick_veto_duration: int,
     ) -> None:
         self.hass = hass
         self._config = config
         self._quick_veto_temp = quick_veto_temp
+        self._coordinator = coordinator
         self._quick_veto_duration = quick_veto_duration
         self._attr_name = "Quick Veto"
         self._attr_unique_id = f"ebusd_quick_veto_{config.key}"
@@ -362,6 +381,11 @@ class EbusdQuickVetoSwitch(SwitchEntity):
         self._unsubscribe: list[Any] = []
 
     async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self._coordinator.observe(
+                self._config.device_id, (f"Z{self._config.zone}Status",), self.async_write_ha_state
+            )
+        )
         if self._config.quick_veto_end_date:
             await self._subscribe(self._config.quick_veto_end_date, self._handle_end_date)
         if self._config.quick_veto_end_time:
@@ -396,6 +420,9 @@ class EbusdQuickVetoSwitch(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        status = self._coordinator.zone_status(self._config)
+        if status is not None:
+            return status == "veto"
         if not self._quick_veto_end_date or not self._quick_veto_end_time:
             return False
         try:

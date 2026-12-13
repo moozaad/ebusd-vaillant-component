@@ -15,7 +15,8 @@ Entities provided by the ebusd Vaillant integration.
 | `EbusdAwayModeSwitch` | Switch to toggle away mode (holiday) for a heating zone, setting start/end dates on ebusd. | `switch` | `--` |
 | `EbusdHwcAwayModeSwitch` | Switch to toggle away mode (holiday) for a hot water circuit, setting dates on ebusd. | `switch` | `--` |
 | `EbusdHwcBoostSwitch` | Switch to toggle hot water boost mode (load) on a water heater circuit. | `switch` | `--` |
-| `EbusdQuickVetoEndEntity` | Datetime entity showing when the quick veto expires on a heating zone. | `datetime` | `--` |
+| `EbusdQuickVetoEndEntity` | Stored quick veto end. It can survive cancellation. Check the zone status for activity. | `datetime` | `--` |
+| `EbusdTimeProgramSensor` | Weekly heating or hot water schedule, current slot and next change. | `sensor` | Read only |
 | `EbusdHolidayEntity` | Datetime entity for holiday start/end dates on a heating zone or hot water circuit. | `datetime` | `--` |
 | `EbusdCoolingDateEntity` | Date entity for the cooling season start/end (`CoolingStartDate` / `CoolingEndDate`). | `datetime` | `--` |
 
