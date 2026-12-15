@@ -342,7 +342,8 @@ async def test_old_sweep_cannot_finish_replacement(hass, mqtt_mock):
     await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_superseded_sweep_cannot_start_on_new_connection(hass, mqtt_mock):
+@pytest.mark.parametrize("stale_first", [True, False])
+async def test_superseded_sweep_cannot_start_on_new_connection(hass, mqtt_mock, stale_first):
     entry = await _setup(hass)
     coordinator = hass.data[DOMAIN][entry.entry_id]
     mqtt_mock.async_publish.reset_mock()
@@ -352,10 +353,14 @@ async def test_superseded_sweep_cannot_start_on_new_connection(hass, mqtt_mock):
             coordinator._connection_changed(connected)
     stale, current = pending
     coordinator._discovery_done = False
-    await stale
-    assert not _publishes(mqtt_mock)
-    assert not coordinator._discovery_done
-    await current
-    assert _publishes(mqtt_mock)
-    assert coordinator._discovery_done
+    for sweep in (stale, current) if stale_first else (current, stale):
+        mqtt_mock.async_publish.reset_mock()
+        before = coordinator._discovery_done
+        await sweep
+        if sweep is stale:
+            assert not _publishes(mqtt_mock)
+            assert coordinator._discovery_done == before
+        else:
+            assert _publishes(mqtt_mock)
+            assert coordinator._discovery_done
     await hass.config_entries.async_unload(entry.entry_id)
