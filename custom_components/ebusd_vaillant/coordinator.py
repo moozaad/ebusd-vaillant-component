@@ -111,7 +111,9 @@ class EbusdCoordinator:
         self._stopping: bool = False
         self._candidates_read_devices: set[str] = set()
         self._primed_topics: set[str] = set()
-        self._disconnected = False
+        self._mqtt_connected = mqtt.is_connected(hass)
+        self._running = True
+        self._discovery_done = False
 
     async def async_start(self) -> None:
         self._unsub = await mqtt.async_subscribe(
@@ -158,12 +160,13 @@ class EbusdCoordinator:
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
         for device in DISCOVERY_DEVICE_NAMES:
             for topic in self._discovery_topics(device, max_zones):
-                if self._stopping:
+                if self._stopping or not self._online:
                     return
                 # A response during this loop starts the candidate sweep.
                 if device in self._candidates_read_devices:
                     break
                 await self._prime_topic(topic)
+        self._discovery_done = self._online
 
     def async_stop(self) -> None:
         self._stopping = True
@@ -317,28 +320,36 @@ class EbusdCoordinator:
                     topics.add(cfg.read_topic)
         return topics
 
+    @property
+    def _online(self) -> bool:
+        return self._mqtt_connected and self._running and not self._stopping
+
     @callback
-    def _connection_changed(self, connected: bool) -> None:
-        if not connected:
-            self._disconnected = True
-        elif self._disconnected and not self._stopping:
-            self._disconnected = False
-            self._primed_topics.clear()
+    def _connection_changed(self, connected: bool, *, daemon: bool = False) -> None:
+        was_online = self._online
+        if daemon:
+            self._running = connected
+        else:
+            self._mqtt_connected = connected
+        if not was_online and self._online:
+            self._primed_topics = set()
             entities = self._entities()
-            self._schedule_task(
-                self._prime_values(entities) if entities else self._discovery_prime(),
-                "ebusd reconnect",
-            )
+            if entities:
+                self._schedule_task(self._prime_values(entities), "ebusd prime values")
+            if not entities or not self._discovery_done:
+                self._schedule_task(self._discovery_prime(), "ebusd discovery prime")
 
     async def _prime_topic(self, topic: str) -> None:
-        if topic in self._primed_topics or self._disconnected:
+        # Hold this connection's set across the await. A late failure must
+        # release only its own reservation, even if we already reconnected.
+        primed = self._primed_topics
+        if topic in primed or not self._online:
             return
-        # Reserve before yielding: discovery and listener tasks can overlap.
-        self._primed_topics.add(topic)
+        primed.add(topic)
         try:
             await mqtt.async_publish(self._hass, f"{topic}/get", "?1")
         except BaseException:
-            self._primed_topics.discard(topic)
+            primed.discard(topic)
             raise
 
     async def _prime_values(self, entities: list[DiscoveredEntity]) -> None:
@@ -359,7 +370,7 @@ class EbusdCoordinator:
             if msg.payload in ("true", "false") and self._entry.options.get(
                 CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES
             ):
-                self._connection_changed(msg.payload == "true")
+                self._connection_changed(msg.payload == "true", daemon=True)
             return
         if msg.topic.endswith(("/get", "/set", "/list")) or device.lower() == "global":
             return
