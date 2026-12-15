@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .const import DEVICE_TYPE_LABELS, META_DEVICE_NAMES
+from .const import DEVICE_TYPE_LABELS, META_DEVICE_NAMES, NON_ZONE_CIRCUITS
 
 
 @dataclass
@@ -522,6 +522,7 @@ _ROLE_PATTERNS: dict[str, list[str]] = {
         "Z{n}CoolingEndDate",
         "z{n}CoolingEndDate",
     ],
+    "basv_manual": ["Z{n}ManualTemp", "z{n}HeatingRoomTempDesiredManualControlled"],
     "zone_day_temp": [
         "Z{n}DayTemp",
         "Z{n}ManualTemp",
@@ -580,15 +581,12 @@ def discovery_candidate_topics(max_zones: int, device: str = "") -> list[str]:
     names: dict[str, None] = {}
     for sensor in _SENSOR_CONFIGS:
         names.update(dict.fromkeys(sensor.topic_keys))
-    # Heat generators and expansion modules do not own controller zone settings.
-    if device.lower() in {"hmu", "vwzio", "vr_71"}:
-        names.update(dict.fromkeys(_ROLE_PATTERNS["run_data_status"]))
-        return list(names)
+    circuit = device.lower()
     for patterns in _ROLE_PATTERNS.values():
         for pattern in patterns:
-            # BASV returns empty legacy day targets. Keep ManualTemp and
-            # ActualRoomTempDesired, and still accept passively reported keys.
-            if device.lower() == "basv" and pattern == "Z{n}DayTemp":
+            if circuit in NON_ZONE_CIRCUITS and pattern.lower().startswith("z{n}"):
+                continue
+            if circuit == "basv" and pattern == "Z{n}DayTemp":
                 continue
             if "{n}" in pattern:
                 names.update(dict.fromkeys(pattern.format(n=n) for n in range(1, max_zones + 1)))
@@ -912,7 +910,10 @@ def _analyze(
             if cooling:
                 hvac_modes.insert(2, "cool")
 
+            # Allow passive DayTemp on older BASV units until ManualTemp arrives.
             day_key = _resolve_key(msgs, "zone_day_temp", n=zone)
+            if device_id.lower() == "basv":
+                day_key = _resolve_key(msgs, "basv_manual", n=zone) or day_key
             cooling_key = _resolve_key(msgs, "zone_cooling_temp", n=zone)
             night_key = _resolve_key(msgs, "zone_night_temp", n=zone)
             if not cooling:

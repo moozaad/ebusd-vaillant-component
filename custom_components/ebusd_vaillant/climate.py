@@ -162,7 +162,7 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             features |= ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
         self._attr_supported_features = features
 
-        self._unsubscribe: list[Any] = []
+        self._unsubscribe: dict[Any, Any] = {}
 
     async def async_added_to_hass(self) -> None:
         register_climate_entity(self.hass, self)
@@ -204,26 +204,35 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         unregister_climate_entity(self.hass, self)
-        for unsub in self._unsubscribe:
+        for unsub in self._unsubscribe.values():
             unsub()
 
     async def async_update_config(
         self, config: DiscoveredClimate, coordinator: EbusdCoordinator
     ) -> None:
         """Subscribe to any temperature topics that became available after initial creation."""
-        if config.target_temperature and not self._config.target_temperature:
+        if (
+            config.target_temperature
+            and config.target_temperature != self._config.target_temperature
+        ):
             await self._subscribe(config.target_temperature, self._handle_target_temp)
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
             val = coordinator.get_current_value(config.target_temperature)
             if val is not None:
                 self._handle_target_temp(val)
-        if config.target_temperature_high and not self._config.target_temperature_high:
+        if (
+            config.target_temperature_high
+            and config.target_temperature_high != self._config.target_temperature_high
+        ):
             await self._subscribe(config.target_temperature_high, self._handle_target_high)
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
             val = coordinator.get_current_value(config.target_temperature_high)
             if val is not None:
                 self._handle_target_high(val)
-        if config.target_temperature_low and not self._config.target_temperature_low:
+        if (
+            config.target_temperature_low
+            and config.target_temperature_low != self._config.target_temperature_low
+        ):
             await self._subscribe(config.target_temperature_low, self._handle_target_low)
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
             val = coordinator.get_current_value(config.target_temperature_low)
@@ -261,7 +270,11 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
                 self.async_write_ha_state()
 
         unsub = await mqtt.async_subscribe(self.hass, topic_cfg.read_topic, _wrap)
-        self._unsubscribe.append(unsub)
+        # A higher-priority target can replace a passive fallback after discovery.
+        previous = self._unsubscribe.get(handler)
+        if previous:
+            previous()
+        self._unsubscribe[handler] = unsub
 
     @callback
     def _zone_changed(self) -> None:

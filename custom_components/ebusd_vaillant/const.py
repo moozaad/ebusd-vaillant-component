@@ -85,7 +85,12 @@ _STAT_HVAC_ACTION_COOLING = frozenset(
 # for them (see EbusdCoordinator._handle_message), so systems with other
 # circuit names still discover entities. Solar/PV circuits are intentionally
 # not included.
+# These circuits may own heating circuits and hot water, but zone controls
+# are served by the controller. Keep aliases in the same discovery family.
+NON_ZONE_CIRCUITS = frozenset({"hmu", "hmux0", "hmu0", "vr_70", "vr_71", "vwz", "vwzio"})
+
 DISCOVERY_DEVICE_NAMES = [
+    "basv",
     "ctlv3",
     "ctlv2",
     "hmu",
