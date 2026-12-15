@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from asyncio import Task
 from collections.abc import Callable
 from typing import Any
@@ -32,6 +33,7 @@ from .const import (
     DEFAULT_ZONES_WITH_TEMP_ONLY,
     DISCOVERY_DEVICE_NAMES,
     META_DEVICE_NAMES,
+    NON_ZONE_CIRCUITS,
 )
 from .discovery import (
     DiscoveredClimate,
@@ -61,9 +63,9 @@ def _entity_sig(e: DiscoveredClimate | DiscoveredWaterHeater | DiscoveredSensor)
             e.timer is not None,
             e.zone_readbacks,
             e.has_quick_veto,
-            e.target_temperature is not None,
-            e.target_temperature_high is not None,
-            e.target_temperature_low is not None,
+            e.target_temperature.read_topic if e.target_temperature else None,
+            e.target_temperature_high.read_topic if e.target_temperature_high else None,
+            e.target_temperature_low.read_topic if e.target_temperature_low else None,
             e.holiday_start_time is not None,
             e.holiday_end_time is not None,
             e.run_data_status is not None,
@@ -107,7 +109,6 @@ class EbusdCoordinator:
         self._unsub: Callable | None = None
         self._bg_tasks: list[Task] = []
         self._stopping: bool = False
-        self._primed_devices: set[str] = set()
         self._candidates_read_devices: set[str] = set()
 
     async def async_start(self) -> None:
@@ -120,50 +121,27 @@ class EbusdCoordinator:
 
     def _discovery_topics(self, device: str, max_zones: int) -> list[str]:
         """Return the minimal discovery topics for one ebusd device."""
-        return [
-            *[f"{self._prefix}/{device}/{t}" for t in _DISCOVERY_TOPICS_HWC],
-            *[f"{self._prefix}/{device}/{t}" for t in _DISCOVERY_TOPICS_PRESSURE],
-            *[f"{self._prefix}/{device}/{t}" for t in _DISCOVERY_TOPICS_SENSORS],
-            *[
-                f"{self._prefix}/{device}/{t.format(n=z)}"
-                for z in range(1, max_zones + 1)
-                for t in _DISCOVERY_TOPICS_ZONE
-            ],
-            *[
-                f"{self._prefix}/{device}/{t.format(n=z)}"
-                for z in range(1, max_zones + 1)
-                for t in _DISCOVERY_TOPICS_ZONE_SENSORS
-            ],
-            *[
-                f"{self._prefix}/{device}/{t.format(n=z)}"
-                for z in range(1, max_zones + 1)
-                for t in _DISCOVERY_TOPICS_ZONE_COOLING
-            ],
-            *[f"{self._prefix}/{device}/{t}" for t in _DISCOVERY_TOPICS_COOLING],
-            *[
-                f"{self._prefix}/{device}/{t.format(n=hc)}"
-                for hc in range(1, max_zones + 1)
-                for t in _DISCOVERY_TOPICS_HC
-            ],
-        ]
-
-    async def _prime_device(self, device: str) -> None:
-        """Prime one device, used when ebusd publishes under an unexpected name."""
-        max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
-        for topic in self._discovery_topics(device, max_zones):
-            if self._stopping:
-                return
-            await mqtt.async_publish(self._hass, topic + "/get", "?1")
+        patterns = [*_DISCOVERY_TOPICS_HWC, *_DISCOVERY_TOPICS_PRESSURE, *_DISCOVERY_TOPICS_SENSORS]
+        patterns.extend(_DISCOVERY_TOPICS_COOLING)
+        for n in range(1, max_zones + 1):
+            patterns.extend(key.format(n=n) for key in _DISCOVERY_TOPICS_HC)
+            if device.lower() not in NON_ZONE_CIRCUITS:
+                for group in (
+                    _DISCOVERY_TOPICS_ZONE,
+                    _DISCOVERY_TOPICS_ZONE_SENSORS,
+                    _DISCOVERY_TOPICS_ZONE_COOLING,
+                ):
+                    patterns.extend(key.format(n=n) for key in group)
+        return [f"{self._prefix}/{device}/{name}" for name in patterns]
 
     async def _read_candidates(self, device: str) -> None:
         """Ask ebusd once for every message discovery can use on *device*.
 
-        A plain read (empty payload), not a poll priority: unknown messages are
-        ignored by ebusd, and the messages of discovered entities get their poll
-        priority from _prime_values() afterwards.
+        Empty payloads leave poll priorities unchanged. Discovered entities
+        get their priority from _prime_values() afterwards.
         """
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
-        topics = discovery_candidate_topics(max_zones)
+        topics = discovery_candidate_topics(max_zones, device)
         _LOGGER.debug("Reading %d discovery candidates for %s", len(topics), device)
         for name in topics:
             if self._stopping:
@@ -171,22 +149,16 @@ class EbusdCoordinator:
             await mqtt.async_publish(self._hass, f"{self._prefix}/{device}/{name}/get", "")
 
     async def _discovery_prime(self) -> None:
-        """Publish ?1 to minimal discovery topics for common device names.
-
-        Triggers ebusd to publish the few values needed for _analyze() to
-        discover entities.  Unknown devices/topics are silently ignored.
-        Once entities are discovered, _prime_values() handles the full set.
-        """
+        """Probe common names first. Expand discovery when a circuit responds."""
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
-        topics: list[str] = []
-        for dev in DISCOVERY_DEVICE_NAMES:
-            self._primed_devices.add(dev)
-            topics.extend(self._discovery_topics(dev, max_zones))
-        _LOGGER.info("Priming discovery: sending %d get requests", len(topics))
-        for topic in topics:
-            if self._stopping:
-                return
-            await mqtt.async_publish(self._hass, topic + "/get", "?1")
+        for device in DISCOVERY_DEVICE_NAMES:
+            for topic in self._discovery_topics(device, max_zones):
+                if self._stopping:
+                    return
+                # A response during this loop starts the candidate sweep.
+                if device in self._candidates_read_devices:
+                    break
+                await mqtt.async_publish(self._hass, topic + "/get", "?1")
 
     def async_stop(self) -> None:
         self._stopping = True
@@ -343,6 +315,8 @@ class EbusdCoordinator:
         for topic in topics:
             if self._stopping:
                 return
+            if re.fullmatch(r"basv/Z[0-9]+DayTemp", topic.removeprefix(self._prefix + "/"), re.I):
+                continue
             get_topic = f"{topic}/get"
             _LOGGER.debug("Priming value: %s", get_topic)
             await mqtt.async_publish(self._hass, get_topic, "?1")
@@ -358,19 +332,15 @@ class EbusdCoordinator:
 
         # ebusd may use a circuit name we did not anticipate (e.g. "700").
         # Prime that device once as soon as anything appears for it.
-        if device not in self._primed_devices and device.lower() not in META_DEVICE_NAMES:
-            self._primed_devices.add(device)
-            self._schedule_task(self._prime_device(device), f"ebusd prime {device}")
-
-        # A device ebusd knows about: read every discovery candidate once, so
-        # entities whose messages nothing else requests are found after ebusd restarts.
-        if (
-            device not in self._candidates_read_devices
+        prime = (
+            self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES)
             and device.lower() not in META_DEVICE_NAMES
             and not device.lower().startswith("scan.")
-            and self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES)
-        ):
-            self._candidates_read_devices.add(device)
+        )
+        circuit = device.lower()
+        if prime and circuit not in self._candidates_read_devices:
+            # Match aliases case-insensitively but publish to the observed topic.
+            self._candidates_read_devices.add(circuit)
             self._schedule_task(self._read_candidates(device), f"ebusd read candidates {device}")
 
         try:

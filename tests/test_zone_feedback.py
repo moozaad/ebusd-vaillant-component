@@ -116,6 +116,18 @@ async def test_zone_status_observers(hass, entry):
     assert not coordinator._observers
 
 
+@pytest.mark.parametrize("legacy_first", [True, False])
+async def test_basv_manual_target_supersedes_day_temp(hass, entry, legacy_first):
+    await send(hass, Z1RoomTemp=20, Z1OpMode="manual")
+    if legacy_first:
+        await send(hass, Z1DayTemp=17)
+    await send(hass, Z1ManualTemp=21)
+    await send(hass, Z1DayTemp=18)
+    assert find(hass, "climate", "zone_1").attributes["temperature"] == 21
+    await send(hass, Z1ManualTemp=22)
+    assert find(hass, "climate", "zone_1").attributes["temperature"] == 22
+
+
 async def test_readback_only_and_legacy_fallback(hass, entry, mqtt_client_mock):
     await send(
         hass,
