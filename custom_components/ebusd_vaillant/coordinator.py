@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from asyncio import Task
+from asyncio import CancelledError, Task
 from collections.abc import Callable
 from typing import Any
 
@@ -107,11 +107,11 @@ class EbusdCoordinator:
         self._live_timers: set[tuple[str, str]] = set()
         self._known_entity_sigs: frozenset[tuple] = frozenset()
         self._unsub: Callable | None = None
-        self._bg_tasks: list[Task] = []
+        self._bg_tasks: set[Task] = set()
         self._stopping: bool = False
         self._candidates_read_devices: set[str] = set()
         self._primed_topics: set[str] = set()
-        self._mqtt_connected = mqtt.is_connected(hass)
+        self._mqtt_connected = False
         self._running = True
         self._discovery_done = False
 
@@ -124,7 +124,7 @@ class EbusdCoordinator:
             self._entry.async_on_unload(
                 mqtt.async_subscribe_connection_status(self._hass, self._connection_changed)
             )
-            self._schedule_task(self._discovery_prime(), "ebusd discovery prime")
+            self._connection_changed(mqtt.is_connected(self._hass))
 
     def _discovery_topics(self, device: str, max_zones: int) -> list[str]:
         """Return the minimal discovery topics for one ebusd device."""
@@ -158,15 +158,20 @@ class EbusdCoordinator:
     async def _discovery_prime(self) -> None:
         """Probe common names first. Expand discovery when a circuit responds."""
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
+        self._discovery_done = False
+        primed = self._primed_topics
+        complete = True
         for device in DISCOVERY_DEVICE_NAMES:
             for topic in self._discovery_topics(device, max_zones):
-                if self._stopping or not self._online:
+                if primed is not self._primed_topics or not self._online:
                     return
                 # A response during this loop starts the candidate sweep.
                 if device in self._candidates_read_devices:
                     break
-                await self._prime_topic(topic)
-        self._discovery_done = self._online
+                if not await self._prime_topic(topic):
+                    complete = False
+        if primed is self._primed_topics:
+            self._discovery_done = complete and self._online
 
     def async_stop(self) -> None:
         self._stopping = True
@@ -179,7 +184,8 @@ class EbusdCoordinator:
 
     def _schedule_task(self, coro, name: str) -> None:
         task = self._hass.async_create_background_task(coro, name)
-        self._bg_tasks.append(task)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     @property
     def manufacturer(self) -> str:
@@ -339,22 +345,28 @@ class EbusdCoordinator:
             if not entities or not self._discovery_done:
                 self._schedule_task(self._discovery_prime(), "ebusd discovery prime")
 
-    async def _prime_topic(self, topic: str) -> None:
+    async def _prime_topic(self, topic: str) -> bool:
         # Hold this connection's set across the await. A late failure must
         # release only its own reservation, even if we already reconnected.
         primed = self._primed_topics
-        if topic in primed or not self._online:
-            return
+        if topic in primed:
+            return True
         primed.add(topic)
         try:
             await mqtt.async_publish(self._hass, f"{topic}/get", "?1")
-        except BaseException:
+        except CancelledError:
             primed.discard(topic)
             raise
+        except Exception:
+            _LOGGER.warning("Failed to prime %s", topic, exc_info=True)
+            primed.discard(topic)
+            return False
+        return True
 
     async def _prime_values(self, entities: list[DiscoveredEntity]) -> None:
+        primed = self._primed_topics
         for topic in self._collect_read_topics(entities):
-            if self._stopping:
+            if primed is not self._primed_topics or not self._online:
                 return
             if re.fullmatch(r"basv/Z[0-9]+DayTemp", topic.removeprefix(self._prefix + "/"), re.I):
                 continue

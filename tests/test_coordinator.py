@@ -230,8 +230,7 @@ async def test_priority_reservation_and_retry(hass, mqtt_mock):
     with patch(
         "custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", overlapping_request
     ):
-        with pytest.raises(RuntimeError, match="failed publish"):
-            await coordinator._prime_topic(topic)
+        assert not await coordinator._prime_topic(topic)
     await coordinator._prime_topic(topic)
     assert _publishes(mqtt_mock).count((topic + "/get", "?1")) == 1
     await hass.config_entries.async_unload(entry.entry_id)
@@ -285,9 +284,56 @@ async def test_late_failure_keeps_new_reservation(hass, mqtt_mock):
         raise RuntimeError("old connection")
 
     with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", reconnect):
-        with pytest.raises(RuntimeError, match="old connection"):
-            await coordinator._prime_topic(topic)
+        assert not await coordinator._prime_topic(topic)
     assert topic in coordinator._primed_topics
     await hass.async_block_till_done(wait_background_tasks=True)
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_partial_failure_does_not_abort_discovery(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
+    sent = []
+
+    async def publish(_, topic, payload):
+        sent.append(topic)
+        if len(sent) == 1:
+            raise RuntimeError("publish failed")
+
+    with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
+        await coordinator._discovery_prime()
+        assert len(sent) > 1
+        assert not coordinator._discovery_done
+        before = len(sent)
+        await coordinator._discovery_prime()
+        assert sent[before:] == [sent[0]]
+        assert coordinator._discovery_done
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_old_sweep_cannot_finish_replacement(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
+    coordinator._discovery_done = False
+    old = coordinator._primed_topics
+    calls = []
+
+    async def publish(_, topic, payload):
+        calls.append(topic)
+        if coordinator._primed_topics is old:
+            coordinator._connection_changed(False)
+            coordinator._connection_changed(True)
+        elif topic == calls[0]:
+            raise RuntimeError("replacement sweep missed first topic")
+
+    with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
+        await coordinator._discovery_prime()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls.count(calls[0]) == 2
+    assert len(calls) == len(set(calls)) + 1
+    assert not coordinator._discovery_done
+    assert not coordinator._bg_tasks
+    await hass.config_entries.async_unload(entry.entry_id)
