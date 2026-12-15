@@ -104,7 +104,7 @@ async def test_mid_sweep_response_stops_blind_probes(hass, mqtt_mock):
             await hass.async_block_till_done(wait_background_tasks=True)
 
     with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", respond):
-        await coordinator._discovery_prime()
+        await coordinator._discovery_prime(coordinator._primed_topics)
         async_fire_mqtt_message(hass, "ebusd/hmu/Example", "{}")
         await hass.async_block_till_done(wait_background_tasks=True)
     assert len([t for t, p in sent if t.lower().startswith("ebusd/hmu/") and p == "?1"]) == 1
@@ -178,6 +178,9 @@ async def test_no_reads_when_priming_disabled(hass, mqtt_mock):
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
+    for value in ("false", "true"):
+        async_fire_mqtt_message(hass, "ebusd/global/running", value)
+        await hass.async_block_till_done(wait_background_tasks=True)
     assert not _publishes(mqtt_mock)
 
     await hass.config_entries.async_unload(entry.entry_id)
@@ -303,11 +306,11 @@ async def test_partial_failure_does_not_abort_discovery(hass, mqtt_mock):
             raise RuntimeError("publish failed")
 
     with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
-        await coordinator._discovery_prime()
+        await coordinator._discovery_prime(coordinator._primed_topics)
         assert len(sent) > 1
         assert not coordinator._discovery_done
         before = len(sent)
-        await coordinator._discovery_prime()
+        await coordinator._discovery_prime(coordinator._primed_topics)
         assert sent[before:] == [sent[0]]
         assert coordinator._discovery_done
     await hass.config_entries.async_unload(entry.entry_id)
@@ -330,10 +333,29 @@ async def test_old_sweep_cannot_finish_replacement(hass, mqtt_mock):
             raise RuntimeError("replacement sweep missed first topic")
 
     with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
-        await coordinator._discovery_prime()
+        await coordinator._discovery_prime(coordinator._primed_topics)
         await hass.async_block_till_done(wait_background_tasks=True)
     assert calls.count(calls[0]) == 2
     assert len(calls) == len(set(calls)) + 1
     assert not coordinator._discovery_done
     assert not coordinator._bg_tasks
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_superseded_sweep_cannot_start_on_new_connection(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    mqtt_mock.async_publish.reset_mock()
+    pending = []
+    with patch.object(coordinator, "_schedule_task", lambda coro, _: pending.append(coro)):
+        for connected in (False, True, False, True):
+            coordinator._connection_changed(connected)
+    stale, current = pending
+    coordinator._discovery_done = False
+    await stale
+    assert not _publishes(mqtt_mock)
+    assert not coordinator._discovery_done
+    await current
+    assert _publishes(mqtt_mock)
+    assert coordinator._discovery_done
     await hass.config_entries.async_unload(entry.entry_id)

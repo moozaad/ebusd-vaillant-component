@@ -155,11 +155,12 @@ class EbusdCoordinator:
                 return
             await mqtt.async_publish(self._hass, f"{self._prefix}/{device}/{name}/get", "")
 
-    async def _discovery_prime(self) -> None:
+    async def _discovery_prime(self, primed: set[str]) -> None:
         """Probe common names first. Expand discovery when a circuit responds."""
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
+        if primed is not self._primed_topics or not self._online:
+            return
         self._discovery_done = False
-        primed = self._primed_topics
         complete = True
         for device in DISCOVERY_DEVICE_NAMES:
             for topic in self._discovery_topics(device, max_zones):
@@ -267,7 +268,9 @@ class EbusdCoordinator:
         if entities:
             listener(entities)
             if self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES):
-                self._schedule_task(self._prime_values(entities), "ebusd prime values")
+                self._schedule_task(
+                    self._prime_values(entities, self._primed_topics), "ebusd prime values"
+                )
 
     def _collect_read_topics(self, entities: list[DiscoveredEntity]) -> set[str]:
         """Collect all unique read topics from discovered entities."""
@@ -341,9 +344,13 @@ class EbusdCoordinator:
             self._primed_topics = set()
             entities = self._entities()
             if entities:
-                self._schedule_task(self._prime_values(entities), "ebusd prime values")
+                self._schedule_task(
+                    self._prime_values(entities, self._primed_topics), "ebusd prime values"
+                )
             if not entities or not self._discovery_done:
-                self._schedule_task(self._discovery_prime(), "ebusd discovery prime")
+                self._schedule_task(
+                    self._discovery_prime(self._primed_topics), "ebusd discovery prime"
+                )
 
     async def _prime_topic(self, topic: str) -> bool:
         # Hold this connection's set across the await. A late failure must
@@ -363,8 +370,7 @@ class EbusdCoordinator:
             return False
         return True
 
-    async def _prime_values(self, entities: list[DiscoveredEntity]) -> None:
-        primed = self._primed_topics
+    async def _prime_values(self, entities: list[DiscoveredEntity], primed: set[str]) -> None:
         for topic in self._collect_read_topics(entities):
             if primed is not self._primed_topics or not self._online:
                 return
@@ -432,4 +438,6 @@ class EbusdCoordinator:
         for listener in self._listeners:
             listener(entities)
         if self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES):
-            self._schedule_task(self._prime_values(entities), "ebusd prime values")
+            self._schedule_task(
+                self._prime_values(entities, self._primed_topics), "ebusd prime values"
+            )
