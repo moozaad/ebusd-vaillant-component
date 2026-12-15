@@ -570,7 +570,7 @@ _ROLE_PATTERNS: dict[str, list[str]] = {
 }
 
 
-def discovery_candidate_topics(max_zones: int) -> list[str]:
+def discovery_candidate_topics(max_zones: int, device: str = "") -> list[str]:
     """Return every message name discovery can use, for zones 1..max_zones.
 
     Entities are only discovered once ebusd has published their message, and
@@ -580,8 +580,16 @@ def discovery_candidate_topics(max_zones: int) -> list[str]:
     names: dict[str, None] = {}
     for sensor in _SENSOR_CONFIGS:
         names.update(dict.fromkeys(sensor.topic_keys))
+    # Heat generators and expansion modules do not own controller zone settings.
+    if device.lower() in {"hmu", "vwzio", "vr_71"}:
+        names.update(dict.fromkeys(_ROLE_PATTERNS["run_data_status"]))
+        return list(names)
     for patterns in _ROLE_PATTERNS.values():
         for pattern in patterns:
+            # BASV returns empty legacy day targets. Keep ManualTemp and
+            # ActualRoomTempDesired, and still accept passively reported keys.
+            if device.lower() == "basv" and pattern == "Z{n}DayTemp":
+                continue
             if "{n}" in pattern:
                 names.update(dict.fromkeys(pattern.format(n=n) for n in range(1, max_zones + 1)))
             else:

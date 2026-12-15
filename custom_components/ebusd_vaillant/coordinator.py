@@ -107,7 +107,6 @@ class EbusdCoordinator:
         self._unsub: Callable | None = None
         self._bg_tasks: list[Task] = []
         self._stopping: bool = False
-        self._primed_devices: set[str] = set()
         self._candidates_read_devices: set[str] = set()
 
     async def async_start(self) -> None:
@@ -158,12 +157,11 @@ class EbusdCoordinator:
     async def _read_candidates(self, device: str) -> None:
         """Ask ebusd once for every message discovery can use on *device*.
 
-        A plain read (empty payload), not a poll priority: unknown messages are
-        ignored by ebusd, and the messages of discovered entities get their poll
-        priority from _prime_values() afterwards.
+        Empty payloads leave poll priorities unchanged. Discovered entities
+        get their priority from _prime_values() afterwards.
         """
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
-        topics = discovery_candidate_topics(max_zones)
+        topics = discovery_candidate_topics(max_zones, device)
         _LOGGER.debug("Reading %d discovery candidates for %s", len(topics), device)
         for name in topics:
             if self._stopping:
@@ -171,17 +169,22 @@ class EbusdCoordinator:
             await mqtt.async_publish(self._hass, f"{self._prefix}/{device}/{name}/get", "")
 
     async def _discovery_prime(self) -> None:
-        """Publish ?1 to minimal discovery topics for common device names.
-
-        Triggers ebusd to publish the few values needed for _analyze() to
-        discover entities.  Unknown devices/topics are silently ignored.
-        Once entities are discovered, _prime_values() handles the full set.
-        """
-        max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
-        topics: list[str] = []
-        for dev in DISCOVERY_DEVICE_NAMES:
-            self._primed_devices.add(dev)
-            topics.extend(self._discovery_topics(dev, max_zones))
+        """Probe common names first. Expand discovery when a circuit responds."""
+        # A blind probe of all zones on every possible circuit produces
+        # hundreds of misses. Seed each family, then read candidates on traffic.
+        topics = [
+            f"{self._prefix}/{dev}/{key}"
+            for dev in DISCOVERY_DEVICE_NAMES
+            if dev not in self._candidates_read_devices
+            for key in (
+                *_DISCOVERY_TOPICS_HWC,
+                *_DISCOVERY_TOPICS_PRESSURE,
+                *_DISCOVERY_TOPICS_SENSORS,
+                "Z1OpMode",
+                "Z1RoomTemp",
+                "Hc1MinFlowTempDesired",
+            )
+        ]
         _LOGGER.info("Priming discovery: sending %d get requests", len(topics))
         for topic in topics:
             if self._stopping:
@@ -343,6 +346,9 @@ class EbusdCoordinator:
         for topic in topics:
             if self._stopping:
                 return
+            device, name = topic.rsplit("/", 2)[-2:]
+            if device.lower() == "basv" and name.lower().endswith("daytemp"):
+                continue
             get_topic = f"{topic}/get"
             _LOGGER.debug("Priming value: %s", get_topic)
             await mqtt.async_publish(self._hass, get_topic, "?1")
@@ -358,19 +364,15 @@ class EbusdCoordinator:
 
         # ebusd may use a circuit name we did not anticipate (e.g. "700").
         # Prime that device once as soon as anything appears for it.
-        if device not in self._primed_devices and device.lower() not in META_DEVICE_NAMES:
-            self._primed_devices.add(device)
-            self._schedule_task(self._prime_device(device), f"ebusd prime {device}")
-
-        # A device ebusd knows about: read every discovery candidate once, so
-        # entities whose messages nothing else requests are found after ebusd restarts.
-        if (
-            device not in self._candidates_read_devices
+        prime = (
+            self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES)
             and device.lower() not in META_DEVICE_NAMES
             and not device.lower().startswith("scan.")
-            and self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES)
-        ):
+        )
+        if prime and device not in self._candidates_read_devices:
             self._candidates_read_devices.add(device)
+            if device not in DISCOVERY_DEVICE_NAMES:
+                self._schedule_task(self._prime_device(device), f"ebusd prime {device}")
             self._schedule_task(self._read_candidates(device), f"ebusd read candidates {device}")
 
         try:

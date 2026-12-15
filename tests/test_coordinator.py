@@ -48,6 +48,35 @@ def test_candidates_cover_all_discovered_messages():
     assert len(topics) == len(set(topics))
 
 
+def test_controller_and_heat_generator_candidates():
+    basv = discovery_candidate_topics(4, "BASV")
+    assert "Z1DayTemp" not in basv and "Z3DayTemp" not in basv
+    assert "Z1ManualTemp" in basv and "Z2ActualRoomTempDesired" in basv
+    assert "Z1DayTemp" in discovery_candidate_topics(4, "700")
+    assert "Z1DayTemp" in discovery_candidate_topics(4, "custom")
+    for device in ("hmu", "vwzio", "vr_71"):
+        keys = discovery_candidate_topics(4, device)
+        assert "Z1DayTemp" not in keys and "Z1OpMode" not in keys
+        assert "RunDataStatuscode" in keys and "YieldHcMonth" in keys
+
+
+async def test_startup_then_basv_discovery(hass, mqtt_mock):
+    entry = await _setup(hass)
+    initial = _publishes(mqtt_mock)
+    assert ("ebusd/hmu/PowerConsumptionHmu/get", "?1") in initial
+    assert ("ebusd/700/Z1RoomTemp/get", "?1") in initial
+    assert len(initial) <= 13 * 12
+    mqtt_mock.async_publish.reset_mock()
+    for name, value in (("Z1RoomTemp", 19), ("Z1OpMode", "auto"), ("Z1DayTemp", 20)):
+        async_fire_mqtt_message(hass, f"ebusd/basv/{name}", json.dumps({"value": {"value": value}}))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    calls = _publishes(mqtt_mock)
+    assert not any("DayTemp" in topic for topic, _ in calls)
+    assert calls.count(("ebusd/basv/Z1ManualTemp/get", "")) == 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_zone_readbacks_primed_only_after_discovery(hass, mqtt_mock, enabled):
     entry = await _setup(hass, {CONF_PRIME_VALUES: enabled})
@@ -89,7 +118,7 @@ async def test_first_message_reads_every_candidate_once(hass, mqtt_mock):
     await hass.async_block_till_done(wait_background_tasks=True)
 
 
-@pytest.mark.parametrize("device", ["global", "broadcast", "scan.08"])
+@pytest.mark.parametrize("device", ["global", "broadcast", "scan.08", "Scan.15"])
 async def test_meta_devices_are_not_read(hass, mqtt_mock, device):
     entry = await _setup(hass)
     mqtt_mock.async_publish.reset_mock()
@@ -97,7 +126,7 @@ async def test_meta_devices_are_not_read(hass, mqtt_mock, device):
     async_fire_mqtt_message(hass, f"{MQTT_PREFIX}/{device}/foo", json.dumps({"value": 1}))
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert not [t for t, p in _publishes(mqtt_mock) if p == ""]
+    assert not _publishes(mqtt_mock)
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -108,11 +137,11 @@ async def test_no_reads_when_priming_disabled(hass, mqtt_mock):
     mqtt_mock.async_publish.reset_mock()
 
     async_fire_mqtt_message(
-        hass, f"{MQTT_PREFIX}/ctlv2/WaterPressure", json.dumps({"value": {"value": 1.6}})
+        hass, f"{MQTT_PREFIX}/basv/WaterPressure", json.dumps({"value": {"value": 1.6}})
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert not [t for t, p in _publishes(mqtt_mock) if p == ""]
+    assert not _publishes(mqtt_mock)
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)

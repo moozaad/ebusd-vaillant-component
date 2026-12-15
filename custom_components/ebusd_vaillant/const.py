@@ -80,7 +80,7 @@ _STAT_HVAC_ACTION_COOLING = frozenset(
 )
 
 # Common ebusd device names to probe for discovery priming.
-# Sending ?1 to these names is harmless (unknown names are silently ignored).
+# Unknown names produce MQTT lookup errors, so keep startup probes limited.
 # Additional names are primed on demand as soon as ebusd publishes anything
 # for them (see EbusdCoordinator._handle_message), so systems with other
 # circuit names still discover entities. Solar/PV circuits are intentionally
