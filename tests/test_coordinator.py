@@ -4,6 +4,8 @@ import json
 from unittest.mock import patch
 
 import pytest
+from homeassistant.components.mqtt.const import MQTT_CONNECTION_STATE
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant.common import MockConfigEntry, async_fire_mqtt_message
 
 from custom_components.ebusd_vaillant.const import CONF_PRIME_VALUES, DOMAIN, NON_ZONE_CIRCUITS
@@ -92,6 +94,7 @@ async def test_startup_then_basv_discovery(hass, mqtt_mock):
 async def test_mid_sweep_response_stops_blind_probes(hass, mqtt_mock):
     entry = await _setup(hass)
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
     sent = []
 
     async def respond(_, topic, payload):
@@ -101,7 +104,7 @@ async def test_mid_sweep_response_stops_blind_probes(hass, mqtt_mock):
             await hass.async_block_till_done(wait_background_tasks=True)
 
     with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", respond):
-        await coordinator._discovery_prime()
+        await coordinator._discovery_prime(coordinator._primed_topics)
         async_fire_mqtt_message(hass, "ebusd/hmu/Example", "{}")
         await hass.async_block_till_done(wait_background_tasks=True)
     assert len([t for t, p in sent if t.lower().startswith("ebusd/hmu/") and p == "?1"]) == 1
@@ -175,7 +178,189 @@ async def test_no_reads_when_priming_disabled(hass, mqtt_mock):
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
+    for value in ("false", "true"):
+        async_fire_mqtt_message(hass, "ebusd/global/running", value)
+        await hass.async_block_till_done(wait_background_tasks=True)
     assert not _publishes(mqtt_mock)
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_prime_once_across_discovery_and_reconnect(hass, mqtt_mock):
+    entry = await _setup(hass)
+    for key, value in (
+        ("Z1RoomTemp", 19),
+        ("Z1OpMode", "auto"),
+        ("Z1ManualTemp", 20),
+        ("Z2RoomTemp", 21),
+        ("Z2OpMode", "auto"),
+    ):
+        async_fire_mqtt_message(hass, f"ebusd/basv/{key}", json.dumps({"value": {"value": value}}))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    priorities = [topic for topic, payload in _publishes(mqtt_mock) if payload == "?1"]
+    assert len(priorities) == len(set(priorities))
+    target = ("ebusd/basv/Z1ManualTemp/get", "?1")
+    assert target in _publishes(mqtt_mock)
+    mqtt_mock.async_publish.reset_mock()
+    async_fire_mqtt_message(hass, "ebusd/global/running", "true")
+    async_fire_mqtt_message(hass, "ebusd/extra/Unknown/list", "1")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _publishes(mqtt_mock)
+    async_fire_mqtt_message(hass, "ebusd/global/running", "false")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    for connected in (False, True):
+        async_dispatcher_send(hass, MQTT_CONNECTION_STATE, connected)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _publishes(mqtt_mock)
+    for value in ("true", "true"):
+        async_fire_mqtt_message(hass, "ebusd/global/running", value)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert _publishes(mqtt_mock).count(target) == 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_priority_reservation_and_retry(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    topic = "ebusd/basv/Z1ManualTemp"
+
+    async def overlapping_request(*args):
+        await coordinator._prime_topic(topic)
+        raise RuntimeError("failed publish")
+
+    with patch(
+        "custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", overlapping_request
+    ):
+        assert not await coordinator._prime_topic(topic)
+    await coordinator._prime_topic(topic)
+    assert _publishes(mqtt_mock).count((topic + "/get", "?1")) == 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_mqtt_reconnect_before_discovery(hass, mqtt_mock):
+    entry = await _setup(hass)
+    initial = _publishes(mqtt_mock)
+    mqtt_mock.async_publish.reset_mock()
+    for connected in (False, True, True):
+        async_dispatcher_send(hass, MQTT_CONNECTION_STATE, connected)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert _publishes(mqtt_mock) == initial
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_reconnect_after_partial_discovery(hass, mqtt_mock):
+    with patch(
+        "custom_components.ebusd_vaillant.coordinator.mqtt.is_connected", return_value=False
+    ):
+        entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert not _publishes(mqtt_mock)
+    async_fire_mqtt_message(hass, "ebusd/basv/Z1RoomTemp", '{"value":{"value":19}}')
+    await hass.async_block_till_done(wait_background_tasks=True)
+    mqtt_mock.async_publish.reset_mock()
+    coordinator._connection_changed(True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ("ebusd/720/Z3RoomTemp/get", "?1") in _publishes(mqtt_mock)
+    await hass.config_entries.async_unload(entry.entry_id)
+    mqtt_mock.async_publish.reset_mock()
+    coordinator._connection_changed(False)
+    coordinator._connection_changed(True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _publishes(mqtt_mock)
+
+
+async def test_late_failure_keeps_new_reservation(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    topic = "ebusd/basv/Z1ManualTemp"
+
+    async def reconnect(_, requested, payload):
+        if requested != topic + "/get":
+            return
+        coordinator._connection_changed(False)
+        coordinator._connection_changed(True)
+        coordinator._primed_topics.add(topic)
+        raise RuntimeError("old connection")
+
+    with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", reconnect):
+        assert not await coordinator._prime_topic(topic)
+    assert topic in coordinator._primed_topics
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_partial_failure_does_not_abort_discovery(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
+    sent = []
+
+    async def publish(_, topic, payload):
+        sent.append(topic)
+        if len(sent) == 1:
+            raise RuntimeError("publish failed")
+
+    with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
+        await coordinator._discovery_prime(coordinator._primed_topics)
+        assert len(sent) > 1
+        assert not coordinator._discovery_done
+        before = len(sent)
+        await coordinator._discovery_prime(coordinator._primed_topics)
+        assert sent[before:] == [sent[0]]
+        assert coordinator._discovery_done
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_old_sweep_cannot_finish_replacement(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
+    coordinator._discovery_done = False
+    old = coordinator._primed_topics
+    calls = []
+
+    async def publish(_, topic, payload):
+        calls.append(topic)
+        if coordinator._primed_topics is old:
+            coordinator._connection_changed(False)
+            coordinator._connection_changed(True)
+        elif topic == calls[0]:
+            raise RuntimeError("replacement sweep missed first topic")
+
+    with patch("custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", publish):
+        await coordinator._discovery_prime(coordinator._primed_topics)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls.count(calls[0]) == 2
+    assert len(calls) == len(set(calls)) + 1
+    assert not coordinator._discovery_done
+    assert not coordinator._bg_tasks
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("stale_first", [True, False])
+async def test_superseded_sweep_cannot_start_on_new_connection(hass, mqtt_mock, stale_first):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    mqtt_mock.async_publish.reset_mock()
+    pending = []
+    with patch.object(coordinator, "_schedule_task", lambda coro, _: pending.append(coro)):
+        for connected in (False, True, False, True):
+            coordinator._connection_changed(connected)
+    stale, current = pending
+    coordinator._discovery_done = False
+    for sweep in (stale, current) if stale_first else (current, stale):
+        mqtt_mock.async_publish.reset_mock()
+        before = coordinator._discovery_done
+        await sweep
+        if sweep is stale:
+            assert not _publishes(mqtt_mock)
+            assert coordinator._discovery_done == before
+        else:
+            assert _publishes(mqtt_mock)
+            assert coordinator._discovery_done
+    await hass.config_entries.async_unload(entry.entry_id)
