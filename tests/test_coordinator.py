@@ -4,6 +4,8 @@ import json
 from unittest.mock import patch
 
 import pytest
+from homeassistant.components.mqtt.const import MQTT_CONNECTION_STATE
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant.common import MockConfigEntry, async_fire_mqtt_message
 
 from custom_components.ebusd_vaillant.const import CONF_PRIME_VALUES, DOMAIN, NON_ZONE_CIRCUITS
@@ -92,6 +94,7 @@ async def test_startup_then_basv_discovery(hass, mqtt_mock):
 async def test_mid_sweep_response_stops_blind_probes(hass, mqtt_mock):
     entry = await _setup(hass)
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator._primed_topics.clear()
     sent = []
 
     async def respond(_, topic, payload):
@@ -177,5 +180,65 @@ async def test_no_reads_when_priming_disabled(hass, mqtt_mock):
 
     assert not _publishes(mqtt_mock)
 
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_prime_once_across_discovery_and_reconnect(hass, mqtt_mock):
+    entry = await _setup(hass)
+    for key, value in (
+        ("Z1RoomTemp", 19),
+        ("Z1OpMode", "auto"),
+        ("Z1ManualTemp", 20),
+        ("Z2RoomTemp", 21),
+        ("Z2OpMode", "auto"),
+    ):
+        async_fire_mqtt_message(hass, f"ebusd/basv/{key}", json.dumps({"value": {"value": value}}))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    priorities = [topic for topic, payload in _publishes(mqtt_mock) if payload == "?1"]
+    assert len(priorities) == len(set(priorities))
+    target = ("ebusd/basv/Z1ManualTemp/get", "?1")
+    assert target in _publishes(mqtt_mock)
+    mqtt_mock.async_publish.reset_mock()
+    async_fire_mqtt_message(hass, "ebusd/global/running", "true")
+    async_fire_mqtt_message(hass, "ebusd/extra/Unknown/list", "1")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _publishes(mqtt_mock)
+    for value in ("false", "true", "true"):
+        async_fire_mqtt_message(hass, "ebusd/global/running", value)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert _publishes(mqtt_mock).count(target) == 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_priority_reservation_and_retry(hass, mqtt_mock):
+    entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    topic = "ebusd/basv/Z1ManualTemp"
+
+    async def overlapping_request(*args):
+        await coordinator._prime_topic(topic)
+        raise RuntimeError("failed publish")
+
+    with patch(
+        "custom_components.ebusd_vaillant.coordinator.mqtt.async_publish", overlapping_request
+    ):
+        with pytest.raises(RuntimeError, match="failed publish"):
+            await coordinator._prime_topic(topic)
+    await coordinator._prime_topic(topic)
+    assert _publishes(mqtt_mock).count((topic + "/get", "?1")) == 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_mqtt_reconnect_before_discovery(hass, mqtt_mock):
+    entry = await _setup(hass)
+    initial = _publishes(mqtt_mock)
+    mqtt_mock.async_publish.reset_mock()
+    for connected in (False, True, True):
+        async_dispatcher_send(hass, MQTT_CONNECTION_STATE, connected)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert _publishes(mqtt_mock) == initial
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)

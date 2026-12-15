@@ -110,6 +110,8 @@ class EbusdCoordinator:
         self._bg_tasks: list[Task] = []
         self._stopping: bool = False
         self._candidates_read_devices: set[str] = set()
+        self._primed_topics: set[str] = set()
+        self._disconnected = False
 
     async def async_start(self) -> None:
         self._unsub = await mqtt.async_subscribe(
@@ -117,6 +119,9 @@ class EbusdCoordinator:
         )
         _LOGGER.debug("ebusd coordinator: listening on %s/#", self._prefix)
         if self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES):
+            self._entry.async_on_unload(
+                mqtt.async_subscribe_connection_status(self._hass, self._connection_changed)
+            )
             self._schedule_task(self._discovery_prime(), "ebusd discovery prime")
 
     def _discovery_topics(self, device: str, max_zones: int) -> list[str]:
@@ -158,7 +163,7 @@ class EbusdCoordinator:
                 # A response during this loop starts the candidate sweep.
                 if device in self._candidates_read_devices:
                     break
-                await mqtt.async_publish(self._hass, topic + "/get", "?1")
+                await self._prime_topic(topic)
 
     def async_stop(self) -> None:
         self._stopping = True
@@ -234,10 +239,8 @@ class EbusdCoordinator:
             return value
         return None
 
-    def add_listener(self, listener: Listener) -> None:
-        """Register a listener. Fires immediately with current state, then on each new discovery."""
-        self._listeners.append(listener)
-        entities = _analyze(
+    def _entities(self) -> list[DiscoveredEntity]:
+        return _analyze(
             self._by_device,
             self._prefix,
             self._display_name,
@@ -247,6 +250,11 @@ class EbusdCoordinator:
             ),
             cooling_mode=self._entry.options.get(CONF_COOLING, DEFAULT_COOLING),
         )
+
+    def add_listener(self, listener: Listener) -> None:
+        """Register a listener. Fires immediately with current state, then on each new discovery."""
+        self._listeners.append(listener)
+        entities = self._entities()
         if entities:
             listener(entities)
             if self._entry.options.get(CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES):
@@ -309,17 +317,37 @@ class EbusdCoordinator:
                     topics.add(cfg.read_topic)
         return topics
 
+    @callback
+    def _connection_changed(self, connected: bool) -> None:
+        if not connected:
+            self._disconnected = True
+        elif self._disconnected and not self._stopping:
+            self._disconnected = False
+            self._primed_topics.clear()
+            entities = self._entities()
+            self._schedule_task(
+                self._prime_values(entities) if entities else self._discovery_prime(),
+                "ebusd reconnect",
+            )
+
+    async def _prime_topic(self, topic: str) -> None:
+        if topic in self._primed_topics or self._disconnected:
+            return
+        # Reserve before yielding: discovery and listener tasks can overlap.
+        self._primed_topics.add(topic)
+        try:
+            await mqtt.async_publish(self._hass, f"{topic}/get", "?1")
+        except BaseException:
+            self._primed_topics.discard(topic)
+            raise
+
     async def _prime_values(self, entities: list[DiscoveredEntity]) -> None:
-        """Publish ?1 to /get topics to prime polling priority for all known values."""
-        topics = self._collect_read_topics(entities)
-        for topic in topics:
+        for topic in self._collect_read_topics(entities):
             if self._stopping:
                 return
             if re.fullmatch(r"basv/Z[0-9]+DayTemp", topic.removeprefix(self._prefix + "/"), re.I):
                 continue
-            get_topic = f"{topic}/get"
-            _LOGGER.debug("Priming value: %s", get_topic)
-            await mqtt.async_publish(self._hass, get_topic, "?1")
+            await self._prime_topic(topic)
 
     @callback
     def _handle_message(self, msg: mqtt.ReceiveMessage) -> None:
@@ -327,7 +355,13 @@ class EbusdCoordinator:
         if len(parts) < 3:
             return
         device, msg_name = parts[1], parts[2]
-        if msg.topic.endswith(("/get", "/set")) or device.lower() == "global":
+        if msg.topic == f"{self._prefix}/global/running":
+            if msg.payload in ("true", "false") and self._entry.options.get(
+                CONF_PRIME_VALUES, DEFAULT_PRIME_VALUES
+            ):
+                self._connection_changed(msg.payload == "true")
+            return
+        if msg.topic.endswith(("/get", "/set", "/list")) or device.lower() == "global":
             return
 
         # ebusd may use a circuit name we did not anticipate (e.g. "700").
@@ -366,16 +400,7 @@ class EbusdCoordinator:
         device_msgs[msg_name] = payload
         for observe_message in tuple(self._observers):
             observe_message(device, msg_name)
-        entities = _analyze(
-            self._by_device,
-            self._prefix,
-            self._display_name,
-            max_zones=self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES),
-            zones_with_temp_only=self._entry.options.get(
-                CONF_ZONES_WITH_TEMP_ONLY, DEFAULT_ZONES_WITH_TEMP_ONLY
-            ),
-            cooling_mode=self._entry.options.get(CONF_COOLING, DEFAULT_COOLING),
-        )
+        entities = self._entities()
         new_sigs = frozenset(_entity_sig(e) for e in entities)
         if new_sigs == self._known_entity_sigs:
             return  # no change in entity set or config  -  skip listener calls
