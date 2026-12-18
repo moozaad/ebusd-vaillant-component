@@ -3,22 +3,36 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import logging
 from typing import Any
 
 from homeassistant.components import mqtt
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import EntityCategory
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import EbusdCoordinator
-from .device import build_device_info
-from .discovery import DiscoveredClimate, DiscoveredSensor, DiscoveredWaterHeater, _get
-from .time_program import evaluate, weekly_schedule
+from .device import build_device_info, move_time_program_entities
+from .discovery import (
+    SENSOR_KIND_ENUM,
+    SENSOR_KIND_NUMERIC,
+    DiscoveredSensor,
+    DiscoveredTimeProgram,
+    _get,
+)
+from .time_program import build_schedule, next_change, slot_at
+from .time_program_editor import get_editor
+
+_LOGGER = logging.getLogger(__name__)
+
+TIME_PROGRAM_STATES = ["active", "inactive"]
+# Wait this long after the last timer message before recomputing the schedule
+REFRESH_DELAY_SECONDS = 1
 
 
 async def async_setup_entry(
@@ -30,85 +44,66 @@ async def async_setup_entry(
     seen: set[str] = set()
 
     def _on_discover(entities: list) -> None:
-        new = []
+        new: list[SensorEntity] = []
         for e in entities:
-            if isinstance(e, DiscoveredSensor) and e.key not in seen:
-                seen.add(e.key)
-                new.append(EbusdSensor(hass, e))
-            elif isinstance(e, (DiscoveredClimate, DiscoveredWaterHeater)) and e.timer:
-                key = f"{e.key}_time_program"
-                if key not in seen:
-                    seen.add(key)
-                    new.append(EbusdTimeProgramSensor(coordinator, e, e.timer))
+            if isinstance(e, DiscoveredTimeProgram):
+                if e.key not in seen:
+                    seen.add(e.key)
+                    new.append(EbusdTimeProgramSensor(hass, coordinator, e))
+                else:
+                    # device assignment may have changed since the first pass
+                    move_time_program_entities(hass, entry, e)
+                continue
+            if not isinstance(e, DiscoveredSensor) or e.key in seen:
+                continue
+            if e.kind == SENSOR_KIND_NUMERIC:
+                new.append(EbusdSensor(hass, coordinator, e))
+            elif e.kind == SENSOR_KIND_ENUM:
+                new.append(EbusdEnumSensor(hass, coordinator, e))
+            else:
+                continue
+            seen.add(e.key)
         if new:
             async_add_entities(new)
 
     coordinator.add_listener(_on_discover)
 
 
-class EbusdTimeProgramSensor(SensorEntity):
-    """The programmed window, independent of overrides and equipment activity."""
+class _EbusdMqttSensor(SensorEntity):
+    """Base class: subscribes to one MQTT topic and hands the field value to _set_value."""
 
     _attr_has_entity_name = True
-    _attr_name = "Time Program"
     _attr_should_poll = False
-    _attr_icon = "mdi:calendar-clock"
-    _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["active", "inactive"]
 
     def __init__(
-        self,
-        coordinator: EbusdCoordinator,
-        config: DiscoveredClimate | DiscoveredWaterHeater,
-        timer: str,
+        self, hass: HomeAssistant, coordinator: EbusdCoordinator, config: DiscoveredSensor
     ) -> None:
-        self._coordinator = coordinator
-        self._device = config.device_id
-        self._attr_extra_state_attributes = {}
-        self._prefix = timer.rsplit("_", 1)[0]
-        self._attr_device_info = build_device_info(config)
-        self._attr_unique_id = f"ebusd_{config.key}_time_program"
-
-    async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            self._coordinator.observe(
-                self._device, (self._prefix + "_",), self._refresh, prefix=True
-            )
-        )
-        self.async_on_remove(async_track_time_change(self.hass, self._tick, second=0))
-        self._refresh()
-
-    @callback
-    def _refresh(self) -> None:
-        messages = self._coordinator.mqtt_values.get(self._device, {})
-        timer = self._prefix + "_Timeslots"
-        if timer not in messages:
-            timer = self._prefix + "_Timeframes"
-        self._schedule = weekly_schedule(messages, timer)
-        self._tick(dt_util.now())
-
-    @callback
-    def _tick(self, now: datetime) -> None:
-        state, slot, change = evaluate(self._schedule, now)
-        attrs = {"schedule": self._schedule, "current_slot": slot, "next_change": change}
-        if state != self._attr_native_value or attrs != self._attr_extra_state_attributes:
-            self._attr_native_value = state
-            self._attr_extra_state_attributes = attrs
-            self.async_write_ha_state()
-
-
-class _EbusdNumericSensor(SensorEntity):
-    """Base class: subscribes to one MQTT topic and exposes a float value."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-
-    def __init__(self, hass: HomeAssistant, read_topic: str, field: str) -> None:
         self.hass = hass
-        self._read_topic = read_topic
-        self._field = field
-        self._attr_native_value: float | None = None
+        self._coordinator = coordinator
+        self._config = config
+        self._read_topic = config.topic.read_topic
+        self._field = config.topic.field
         self._unsubscribe: Any = None
+        self._attr_name = config.name
+        self._attr_unique_id = f"{config.unique_id_prefix}_{config.key}"
+        self._attr_device_class = (
+            SensorDeviceClass(config.device_class) if config.device_class else None
+        )
+        self._attr_state_class = (
+            SensorStateClass(config.state_class) if config.state_class else None
+        )
+        self._attr_native_unit_of_measurement = config.unit
+        self._attr_entity_category = (
+            EntityCategory(config.entity_category) if config.entity_category else None
+        )
+        self._attr_entity_registry_enabled_default = config.enabled_default
+        if config.translation_key:
+            self._attr_translation_key = config.translation_key
+        self._attr_device_info = build_device_info(config)
+
+    def _set_value(self, value: Any) -> bool:
+        """Store *value* as native value; return False to skip the state write."""
+        raise NotImplementedError
 
     async def async_added_to_hass(self) -> None:
         @callback
@@ -118,30 +113,139 @@ class _EbusdNumericSensor(SensorEntity):
             except json.JSONDecodeError, ValueError:
                 payload = msg.payload
             value = _get(payload, self._field)
-            if value is not None:
-                try:
-                    self._attr_native_value = float(value)
-                    self.async_write_ha_state()
-                except TypeError, ValueError:
-                    pass
+            if value is not None and self._set_value(value):
+                self.async_write_ha_state()
 
         self._unsubscribe = await mqtt.async_subscribe(self.hass, self._read_topic, _handle)
+        if not self._config.enabled_default:
+            # The coordinator doesn't poll sensors disabled by default; the user enabled this one.
+            self._coordinator.prime_topic(self._read_topic, self._config.poll_priority)
 
     async def async_will_remove_from_hass(self) -> None:
         if self._unsubscribe:
             self._unsubscribe()
 
 
-class EbusdSensor(_EbusdNumericSensor):
-    """Generic numeric sensor for ebusd Vaillant (energy, power, COP, pressure)."""
+class EbusdSensor(_EbusdMqttSensor):
+    """Numeric sensor (temperature, pressure, energy, power, COP, counters, ...)."""
 
-    def __init__(self, hass: HomeAssistant, config: DiscoveredSensor) -> None:
-        super().__init__(hass, config.topic.read_topic, config.topic.field)
+    def _set_value(self, value: Any) -> bool:
+        try:
+            self._attr_native_value = float(value)
+        except TypeError, ValueError:
+            return False
+        return True
+
+
+class EbusdEnumSensor(_EbusdMqttSensor):
+    """Enum sensor for an ebusd value list, e.g. the heat pump status code."""
+
+    def __init__(
+        self, hass: HomeAssistant, coordinator: EbusdCoordinator, config: DiscoveredSensor
+    ) -> None:
+        super().__init__(hass, coordinator, config)
+        self._attr_options = list(config.options or ())
+
+    def _set_value(self, value: Any) -> bool:
+        state = str(value)
+        if state not in self._attr_options:
+            # Newer ebusd definitions or devices may know values we don't.
+            _LOGGER.debug("%s: adding unknown value %r to options", self.entity_id, state)
+            self._attr_options.append(state)
+        self._attr_native_value = state
+        return True
+
+
+class EbusdTimeProgramSensor(SensorEntity):
+    """Read-only weekly time program (schedule) of a zone, hot water or circulation."""
+
+    # State is "active" while the current time lies inside a time slot.  Attributes:
+    # schedule (full week), slot_start / slot_end / slot_temperature, next_change.
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = TIME_PROGRAM_STATES
+    _attr_translation_key = "ebusd_time_program"
+    # The weekly schedule only changes when it is edited; keep it out of the
+    # recorder, which would otherwise store it again on every state change.
+    _unrecorded_attributes = frozenset({"schedule"})
+
+    def __init__(
+        self, hass: HomeAssistant, coordinator: EbusdCoordinator, config: DiscoveredTimeProgram
+    ) -> None:
+        self.hass = hass
+        self._config = config
+        self._editor = get_editor(hass, coordinator, config)
         self._attr_name = config.name
-        self._attr_unique_id = f"{config.unique_id_prefix}_{config.key}"
-        self._attr_device_class = (
-            SensorDeviceClass(config.device_class) if config.device_class else None
-        )
-        self._attr_state_class = SensorStateClass(config.state_class)
-        self._attr_native_unit_of_measurement = config.unit
+        self._attr_unique_id = config.sensor_id
         self._attr_device_info = build_device_info(config)
+        self._unsub_timer: CALLBACK_TYPE | None = None
+        self._unsub_refresh: CALLBACK_TYPE | None = None
+        self._attr_native_value: str | None = None
+        self._attr_extra_state_attributes: dict[str, Any] = {}
+
+    async def async_added_to_hass(self) -> None:
+        await self._editor.async_acquire()
+        self.async_on_remove(self._editor.release)
+        self.async_on_remove(self._editor.add_bus_listener(self._schedule_refresh))
+        if self._editor.bus_received:
+            self._refresh()
+
+    @callback
+    def _schedule_refresh(self) -> None:
+        """Bundle the burst of timer messages (1 + 21 per program) into one update."""
+        if self._unsub_refresh is None:
+            self._unsub_refresh = async_call_later(
+                self.hass, REFRESH_DELAY_SECONDS, self._delayed_refresh
+            )
+
+    @callback
+    def _delayed_refresh(self, _now: Any) -> None:
+        self._unsub_refresh = None
+        self._refresh()
+
+    @callback
+    def _refresh(self, _now: Any = None) -> None:
+        """Recompute state + attributes and schedule the next re-evaluation."""
+        if self._unsub_timer:
+            self._unsub_timer()
+            self._unsub_timer = None
+        if not self._editor.bus_received:
+            return
+        schedule = build_schedule(
+            self._editor.bus_counts, self._editor.bus_payloads, self._config.has_temperature
+        )
+        if self._config.passive:
+            counts = self._editor.bus_counts
+            if counts is None or any(
+                len(slots) != count for slots, count in zip(schedule.values(), counts, strict=True)
+            ):
+                self._attr_native_value = None
+                self._attr_extra_state_attributes = {}
+                self.async_write_ha_state()
+                return
+        now = dt_util.now()
+        current = slot_at(schedule, now)
+        change = next_change(schedule, now)
+        self._attr_native_value = "active" if current else "inactive"
+        attrs: dict[str, Any] = {
+            "program": self._config.program,
+            "schedule": schedule,
+            "slot_start": current["start"] if current else None,
+            "slot_end": current["end"] if current else None,
+            "next_change": change.isoformat() if change else None,
+        }
+        if self._config.has_temperature:
+            attrs["slot_temperature"] = current.get("temperature") if current else None
+        self._attr_extra_state_attributes = attrs
+        if change is not None:
+            self._unsub_timer = async_track_point_in_time(self.hass, self._refresh, change)
+        if self.hass is not None and self.entity_id:
+            self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self) -> None:
+        for unsub in (self._unsub_timer, self._unsub_refresh):
+            if unsub:
+                unsub()
+        self._unsub_timer = self._unsub_refresh = None

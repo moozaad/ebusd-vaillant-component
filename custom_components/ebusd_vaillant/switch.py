@@ -21,6 +21,10 @@ from .const import (
     DEFAULT_QUICK_VETO_DURATION,
     DEFAULT_QUICK_VETO_TEMP,
     DOMAIN,
+    ZONE_SF_MODE_NONE,
+    zone_away,
+    zone_boost,
+    zone_status,
 )
 from .coordinator import EbusdCoordinator
 from .device import build_device_info
@@ -52,17 +56,19 @@ async def async_setup_entry(
             if isinstance(e, DiscoveredClimate):
                 key = f"{e.key}_away_mode"
                 if key not in entities_by_key:
-                    entity = EbusdAwayModeSwitch(hass, e, coordinator, away_duration)
+                    entity = EbusdAwayModeSwitch(hass, e, away_duration)
                     entities_by_key[key] = entity
                     new.append(entity)
                 if e.has_quick_veto:
                     veto_key = f"{e.key}_quick_veto"
                     if veto_key not in entities_by_key:
-                        entity = EbusdQuickVetoSwitch(
-                            hass, e, coordinator, quick_veto_temp, quick_veto_duration
-                        )
+                        entity = EbusdQuickVetoSwitch(hass, e, quick_veto_temp, quick_veto_duration)
                         entities_by_key[veto_key] = entity
                         new.append(entity)
+                    else:
+                        veto = entities_by_key[veto_key]
+                        if isinstance(veto, EbusdQuickVetoSwitch) and veto.hass is not None:
+                            hass.async_create_task(veto.async_update_config(e))
             elif isinstance(e, DiscoveredWaterHeater):
                 if e.holiday_start and e.holiday_end:
                     key = f"{e.key}_away_mode"
@@ -89,30 +95,21 @@ class EbusdAwayModeSwitch(SwitchEntity):
     _attr_should_poll = False
     _attr_icon = "mdi:airplane-takeoff"
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        config: DiscoveredClimate,
-        coordinator: EbusdCoordinator,
-        away_duration: int,
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, config: DiscoveredClimate, away_duration: int) -> None:
         self.hass = hass
         self._config = config
-        self._coordinator = coordinator
         self._away_duration = away_duration
         self._attr_name = "Away Mode"
         self._attr_unique_id = f"ebusd_away_mode_{config.key}"
         self._attr_device_info = build_device_info(config)
         self._holiday_start: str | None = None
         self._holiday_end: str | None = None
+        self._zone_status: str | None = None
         self._unsubscribe: list[Any] = []
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            self._coordinator.observe(
-                self._config.device_id, (f"Z{self._config.zone}Status",), self.async_write_ha_state
-            )
-        )
+        if self._config.zone_status:
+            await self._subscribe(self._config.zone_status, self._handle_zone_status)
         if self._config.holiday_start:
             await self._subscribe(self._config.holiday_start, self._handle_holiday_start)
         if self._config.holiday_end:
@@ -145,11 +142,14 @@ class EbusdAwayModeSwitch(SwitchEntity):
     def _handle_holiday_end(self, value: Any) -> None:
         self._holiday_end = str(value)
 
+    @callback
+    def _handle_zone_status(self, value: Any) -> None:
+        self._zone_status = zone_status(value)
+
     @property
     def is_on(self) -> bool:
-        status = self._coordinator.zone_status(self._config)
-        if status is not None:
-            return status == "holidayaway"
+        if (away := zone_away(self._zone_status)) is not None:
+            return away
         if not self._holiday_start or not self._holiday_end:
             return False
         try:
@@ -364,28 +364,27 @@ class EbusdQuickVetoSwitch(SwitchEntity):
         self,
         hass: HomeAssistant,
         config: DiscoveredClimate,
-        coordinator: EbusdCoordinator,
         quick_veto_temp: float,
         quick_veto_duration: int,
     ) -> None:
         self.hass = hass
         self._config = config
         self._quick_veto_temp = quick_veto_temp
-        self._coordinator = coordinator
         self._quick_veto_duration = quick_veto_duration
         self._attr_name = "Quick Veto"
         self._attr_unique_id = f"ebusd_quick_veto_{config.key}"
         self._attr_device_info = build_device_info(config)
         self._quick_veto_end_date: str | None = None
         self._quick_veto_end_time: str | None = None
+        self._zone_status: str | None = None
+        self._sf_mode: str | None = None
         self._unsubscribe: list[Any] = []
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            self._coordinator.observe(
-                self._config.device_id, (f"Z{self._config.zone}Status",), self.async_write_ha_state
-            )
-        )
+        if self._config.zone_status:
+            await self._subscribe(self._config.zone_status, self._handle_zone_status)
+        if self._config.sf_mode:
+            await self._subscribe(self._config.sf_mode, self._handle_sf_mode)
         if self._config.quick_veto_end_date:
             await self._subscribe(self._config.quick_veto_end_date, self._handle_end_date)
         if self._config.quick_veto_end_time:
@@ -418,11 +417,24 @@ class EbusdQuickVetoSwitch(SwitchEntity):
     def _handle_end_time(self, value: Any) -> None:
         self._quick_veto_end_time = str(value)
 
+    @callback
+    def _handle_zone_status(self, value: Any) -> None:
+        self._zone_status = zone_status(value)
+
+    @callback
+    def _handle_sf_mode(self, value: Any) -> None:
+        self._sf_mode = str(value).strip().lower()
+
+    async def async_update_config(self, config: DiscoveredClimate) -> None:
+        """Pick up Z{n}SFMode when it is discovered after the switch was created."""
+        if config.sf_mode and not self._config.sf_mode and self.entity_id:
+            await self._subscribe(config.sf_mode, self._handle_sf_mode)
+        self._config = config
+
     @property
     def is_on(self) -> bool:
-        status = self._coordinator.zone_status(self._config)
-        if status is not None:
-            return status == "veto"
+        if (boost := zone_boost(self._zone_status, self._sf_mode)) is not None:
+            return boost
         if not self._quick_veto_end_date or not self._quick_veto_end_time:
             return False
         try:
@@ -455,6 +467,11 @@ class EbusdQuickVetoSwitch(SwitchEntity):
             await self._publish(qd.write_topic, str(self._quick_veto_duration))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        sf = self._config.sf_mode
+        if sf and sf.write_topic:
+            # Ends the quick veto right away (see EbusdClimateEntity._cancel_quick_veto).
+            await self._publish(sf.write_topic, ZONE_SF_MODE_NONE)
+            return
         qd = self._config.quick_veto_duration
         if qd and qd.write_topic:
             await self._publish(qd.write_topic, "0")
