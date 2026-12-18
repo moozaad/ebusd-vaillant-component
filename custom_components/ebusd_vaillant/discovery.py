@@ -1185,6 +1185,8 @@ def payload_values(payload: Any) -> list[Any]:
     * named fields: ``{"htm": {"value": "07:00"}, "htm_1": {"value": "20:30"}}``
     * indexed fields: ``{"0": {"name": "slotCount", "value": 1}, "1": {...}}``
     """
+    if isinstance(payload, list):
+        payload = {str(i): v for i, v in enumerate(payload)}
     if not isinstance(payload, dict):
         return []
     items = list(payload.items())
@@ -1557,11 +1559,13 @@ def _analyze(
                 hvac_modes.insert(2, "cool")
 
             day_key = _resolve_key(msgs, "zone_day_temp", n=zone)
-            # A stale Z{n}DayTemp may linger after switching to the newer
-            # definitions; prefer Z{n}ManualTemp when the controller speaks "manual".
-            if (
-                _vocab == MODE_VOCAB_MANUAL or device_id.lower() == "basv"
-            ) and f"Z{zone}ManualTemp" in msgs:
+            # A stale DayTemp can linger even when BASV is in auto.
+            if device_id.lower() == "basv":
+                for pattern in _ROLE_PATTERNS["zone_day_temp"][1:]:
+                    if (key := pattern.format(n=zone)) in msgs:
+                        day_key = key
+                        break
+            elif _vocab == MODE_VOCAB_MANUAL and f"Z{zone}ManualTemp" in msgs:
                 day_key = f"Z{zone}ManualTemp"
             eff_key = _resolve_key(msgs, "zone_effective_target", n=zone)
             if eff_key and not _is_number(_get(msgs[eff_key], _infer_field(msgs[eff_key]))):

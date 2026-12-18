@@ -40,6 +40,8 @@ from .const import (
     TIME_PROGRAM_REFRESH_HOURS,
 )
 from .discovery import (
+    TIMER_DAYS,
+    TIMER_SLOTS_PER_DAY,
     DiscoveredClimate,
     DiscoveredCoolTempLimit,
     DiscoveredFlowTempRange,
@@ -53,6 +55,7 @@ from .discovery import (
     discover_manufacturer,
     discovery_candidate_topics,
 )
+from .time_program import parse_slot_counts
 from .writes import WriteGuard
 
 if TYPE_CHECKING:
@@ -134,8 +137,10 @@ class EbusdCoordinator:
         self._unsub: Callable | None = None
         self._bg_tasks: set[Task] = set()
         self._stopping: bool = False
+        self._discovery_done = False
         self._mqtt_connected = False
         self._running = True
+        self._live_timers: set[tuple[str, str]] = set()
         self._candidates_read_devices: set[str] = set()
         # Topics that already got their poll priority. ebusd keeps it until it
         # restarts, and every ?1 makes ebusd read the message right away.
@@ -202,13 +207,17 @@ class EbusdCoordinator:
     async def _discovery_prime(self, batch: dict[str, int]) -> None:
         """Use plain reads until a device answers and starts its candidate sweep."""
         max_zones = self._entry.options.get(CONF_MAX_ZONES, DEFAULT_MAX_ZONES)
+        complete = True
         for device in DISCOVERY_DEVICE_NAMES:
             for topic in self._discovery_topics(device, max_zones):
                 if batch is not self._primed_topics or not self._online:
                     return
                 if device in self._candidates_read_devices:
                     break
-                await self._publish_read(topic, "")
+                if not await self._publish_read(topic, ""):
+                    complete = False
+        if batch is self._primed_topics and self._online:
+            self._discovery_done = complete
 
     async def async_write_setpoint(
         self, topic_cfg: TopicConfig, payload: str, skip_unchanged: bool = True
@@ -473,7 +482,8 @@ class EbusdCoordinator:
         entities = self._analyze()
         if entities:
             self._schedule_prime_values(entities)
-        else:
+        if not entities or not self._discovery_done:
+            self._discovery_done = False
             self._schedule_task(self._discovery_prime(self._primed_topics), "ebusd discovery prime")
 
     def _analyze(self) -> list[DiscoveredEntity]:
@@ -523,10 +533,31 @@ class EbusdCoordinator:
             payload = msg.payload
 
         device_msgs = self._by_device.setdefault(device, {})
-        if device_msgs.get(msg_name) == payload:
-            return  # unchanged  -  skip re-analysis
-
-        device_msgs[msg_name] = payload
+        if device.lower() == "basv" and "Timer_" in msg_name:
+            timer, suffix = msg_name.split("_", 1)
+            if suffix in ("Timeslots", "Timeframes"):
+                # Canonicalise before discovery. Retained aliases cannot undo live counts.
+                if msg.retain and (device, timer) in self._live_timers:
+                    return
+                if not msg.retain:
+                    self._live_timers.add((device, timer))
+                msg_name = f"{timer}_Timeframes"
+                if counts := parse_slot_counts(payload):
+                    for day, count in zip(TIMER_DAYS, counts, strict=True):
+                        for idx in range(count, TIMER_SLOTS_PER_DAY):
+                            device_msgs.pop(f"{timer}_{day}{idx}", None)
+            device_msgs[msg_name] = payload
+            for editor in self.time_program_editors.values():
+                if (
+                    editor.config.device_id == device
+                    and editor.config.timeframes.read_topic.endswith(f"/{timer}_Timeframes")
+                ):
+                    editor.refresh_broadcast(device_msgs)
+                    return
+        elif device_msgs.get(msg_name) == payload:
+            return
+        else:
+            device_msgs[msg_name] = payload
         entities = self._analyze()
         new_sigs = frozenset(_entity_sig(e) for e in entities)
         if new_sigs == self._known_entity_sigs:

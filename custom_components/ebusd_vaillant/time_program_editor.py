@@ -77,14 +77,7 @@ def get_editor(
     if editor is None:
         editor = editors[config.key] = TimeProgramEditor(hass, config)
         if config.passive:
-            # Discovery may have consumed the only broadcast for this hour.
-            cache = coordinator.mqtt_values.get(config.device_id, {})
-            editor.bus_counts = parse_slot_counts(cache.get(editor._tf_name))
-            for day, topics in config.slots.items():
-                editor.bus_payloads[day] = [
-                    cache.get(t.read_topic.rsplit("/", 1)[-1]) for t in topics
-                ]
-            editor.bus_received = editor.bus_counts is not None
+            editor.refresh_broadcast(coordinator.mqtt_values.get(config.device_id, {}))
     return editor
 
 
@@ -174,21 +167,22 @@ class TimeProgramEditor:
 
     # -- lifecycle -----------------------------------------------------------
 
+    def refresh_broadcast(self, messages: dict[str, Any]) -> None:
+        """Use the coordinator cache, including slots received before discovery."""
+        self.bus_counts = parse_slot_counts(messages.get(self._tf_name))
+        for day, topics in self.config.slots.items():
+            self.bus_payloads[day] = [messages.get(t.read_topic.rsplit("/", 1)[-1]) for t in topics]
+        self._notify_bus()
+
     async def async_acquire(self) -> None:
         self._users += 1
-        if self._users > 1:
+        if self.config.passive or self._users > 1:
             return
 
         @callback
         def _on_counts(msg: mqtt.ReceiveMessage) -> None:
-            if self.config.passive and msg.retain and self.bus_counts is not None:
-                return
             counts = parse_slot_counts(decode_payload(msg.payload))
             if counts is not None:
-                if self.config.passive and self.bus_counts:
-                    for day, idx in DAY_INDEX.items():
-                        for pos in range(max(0, counts[idx]), len(self.bus_payloads[day])):
-                            self.bus_payloads[day][pos] = None
                 self.bus_counts = list(counts)
                 if self.counts is not None:
                     for day in self._pending:  # keep staged counts
@@ -201,13 +195,6 @@ class TimeProgramEditor:
         self._unsubs.append(
             await mqtt.async_subscribe(self.hass, self.config.timeframes.read_topic, _on_counts)
         )
-        if self.config.passive:
-            alias = "Timeslots" if self._tf_name.endswith("_Timeframes") else "Timeframes"
-            self._unsubs.append(
-                await mqtt.async_subscribe(
-                    self.hass, f"{self._base}/{self._msg_prefix}_{alias}", _on_counts
-                )
-            )
         for day, topics in self.config.slots.items():
             for idx, topic in enumerate(topics):
                 self._unsubs.append(

@@ -25,7 +25,7 @@ from .discovery import (
     DiscoveredTimeProgram,
     _get,
 )
-from .time_program import build_schedule, next_change, slot_at
+from .time_program import build_schedule, next_change, slot_at, valid_broadcast
 from .time_program_editor import get_editor
 
 _LOGGER = logging.getLogger(__name__)
@@ -216,15 +216,13 @@ class EbusdTimeProgramSensor(SensorEntity):
         schedule = build_schedule(
             self._editor.bus_counts, self._editor.bus_payloads, self._config.has_temperature
         )
-        if self._config.passive:
-            counts = self._editor.bus_counts
-            if counts is None or any(
-                len(slots) != count for slots, count in zip(schedule.values(), counts, strict=True)
-            ):
-                self._attr_native_value = None
-                self._attr_extra_state_attributes = {}
-                self.async_write_ha_state()
-                return
+        if self._config.passive and not valid_broadcast(
+            schedule, self._editor.bus_counts, self._config.program == "heating"
+        ):
+            self._attr_native_value = None
+            self._attr_extra_state_attributes = {}
+            self.async_write_ha_state()
+            return
         now = dt_util.now()
         current = slot_at(schedule, now)
         change = next_change(schedule, now)

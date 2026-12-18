@@ -38,14 +38,15 @@ def find(hass, domain, suffix):
 
 
 @pytest.mark.parametrize("legacy_first", [True, False])
-async def test_basv_manual_target_supersedes_day_temp(hass, entry, legacy_first):
+@pytest.mark.parametrize("name", ["Z1ManualTemp", "z1HeatingRoomTempDesiredManualControlled"])
+async def test_basv_manual_target_supersedes_day_temp(hass, entry, legacy_first, name):
     await send(hass, Z1RoomTemp=20, Z1OpMode="auto")
     if legacy_first:
         await send(hass, Z1DayTemp=17)
-    await send(hass, Z1ManualTemp=21)
+    await send(hass, **{name: 21})
     await send(hass, Z1DayTemp=18)
     assert find(hass, "climate", "zone_1").attributes["temperature"] == 21
-    await send(hass, Z1ManualTemp=22)
+    await send(hass, **{name: 22})
     assert find(hass, "climate", "zone_1").attributes["temperature"] == 22
 
 
@@ -108,3 +109,51 @@ async def test_passive_basv_schedules(hass, entry, mqtt_mock):
         for c in mqtt_mock.async_publish.call_args_list
     )
     assert not hass.states.async_all("calendar")
+
+
+async def test_live_timer_alias_precedes_retained_before_discovery(hass, entry):
+    from homeassistant.helpers import entity_registry as er
+
+    from .test_time_program import _settle
+
+    await send(
+        hass,
+        Z1Timer_Timeslots=counts(1, 0, 0, 0, 0, 0, 0),
+        Z1Timer_Monday0=slot("06:00", "08:00", 19),
+    )
+    async_fire_mqtt_message(
+        hass, "ebusd/basv/Z1Timer_Timeframes", json.dumps(counts(*[0] * 7)), retain=True
+    )
+    await send(hass, Z1RoomTemp=19, Z1OpMode="auto")
+    await _settle(hass)
+    entity = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, "ebusd_basv_zone1_time_program"
+    )
+    assert hass.states.get(entity).attributes["schedule"]["monday"][0]["temperature"] == 19
+    await send(hass, Z1Timer_Monday1=slot("12:00", "13:00", 20))
+    await send(hass, Z1Timer_Timeslots=counts(1, 0, 0, 0, 0, 0, 0))
+    await send(hass, Z1Timer_Timeframes=counts(2, 0, 0, 0, 0, 0, 0))
+    await _settle(hass)
+    assert hass.states.get(entity).state == "unknown"
+
+
+@pytest.mark.parametrize(
+    "bad", [slot("22:75", "24:00", 15), slot("21:00", "23:00", 15), slot("22:00", "23:00", "nan")]
+)
+def test_invalid_passive_period(bad):
+    from custom_components.ebusd_vaillant.time_program import build_schedule, valid_broadcast
+
+    totals = [2, 0, 0, 0, 0, 0, 0]
+    schedule = build_schedule(totals, {"monday": [slot("07:00", "22:00", 19), bad]})
+    assert not valid_broadcast(schedule, totals, True)
+
+
+def test_passive_timer_arrays():
+    from custom_components.ebusd_vaillant.time_program import parse_slot, parse_slot_counts
+
+    assert parse_slot_counts([1, 0, 0, 0, 0, 0, 0]) == [1, 0, 0, 0, 0, 0, 0]
+    assert parse_slot(["06:00", "08:00", 19]) == {
+        "start": "06:00",
+        "end": "08:00",
+        "temperature": 19,
+    }

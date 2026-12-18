@@ -14,6 +14,8 @@ ebusd message layout (ctlv2, ``15.ctlv2.csv``):
 from __future__ import annotations
 
 import json
+import math
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -64,7 +66,7 @@ def parse_slot_counts(payload: Any) -> list[int] | None:
     if len(values) < len(DAY_KEYS):
         return None
     try:
-        counts = [int(v) for v in values[: len(DAY_KEYS)]]
+        counts = [int(str(v)) for v in values[: len(DAY_KEYS)]]
         return counts if all(0 <= n <= TIMER_SLOTS_PER_DAY for n in counts) else None
     except TypeError, ValueError:
         return None
@@ -112,6 +114,26 @@ def build_schedule(
         slots.sort(key=lambda s: _to_minutes(s["start"]))
         schedule[day] = slots
     return schedule
+
+
+def valid_broadcast(schedule: Schedule, counts: list[int] | None, heating: bool) -> bool:
+    """A broadcast is incomplete until all advertised periods are usable."""
+    if counts is None:
+        return False
+    for day, count in zip(DAY_KEYS, counts, strict=True):
+        if len(schedule[day]) != count:
+            return False
+        previous = "00:00"
+        for slot in schedule[day]:
+            for value in (slot["start"], slot["end"]):
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d|24:00", value):
+                    return False
+            if slot["start"] < previous:
+                return False
+            previous = slot["end"]
+            if heating and (slot["temperature"] is None or not math.isfinite(slot["temperature"])):
+                return False
+    return True
 
 
 def _ranges(schedule: Schedule) -> _Ranges:

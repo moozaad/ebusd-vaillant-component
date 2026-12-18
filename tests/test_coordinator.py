@@ -1,6 +1,7 @@
 """Tests for the coordinator's requests to ebusd at startup."""
 
 import json
+from unittest.mock import patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, async_fire_mqtt_message
@@ -219,3 +220,24 @@ async def test_reconnect_and_failed_priority(hass, mqtt_mock):
     await hass.async_block_till_done(wait_background_tasks=True)
     assert coordinator.polled_topics[probe] == 1
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reconnect_after_partial_discovery(hass, mqtt_mock):
+    with patch(
+        "custom_components.ebusd_vaillant.coordinator.mqtt.is_connected", return_value=False
+    ):
+        entry = await _setup(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert not _publishes(mqtt_mock)
+    async_fire_mqtt_message(hass, "ebusd/basv/Z1RoomTemp", '{"value":{"value":19}}')
+    await hass.async_block_till_done(wait_background_tasks=True)
+    mqtt_mock.async_publish.reset_mock()
+    coordinator._connection_changed(True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ("ebusd/720/Z3RoomTemp/get", "") in _publishes(mqtt_mock)
+    await hass.config_entries.async_unload(entry.entry_id)
+    mqtt_mock.async_publish.reset_mock()
+    coordinator._connection_changed(False)
+    coordinator._connection_changed(True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _publishes(mqtt_mock)
