@@ -14,6 +14,8 @@ controlled over [ebusd](https://github.com/john30/ebusd) via MQTT.
 - **Hot water (HWC)**  -  operation mode, target/current temperature
 - **Water pressure sensor**  -  live pressure reading in bar
 - **Preset modes**  -  Boost (quick veto) and Away (holiday period)
+- **Time programs**  -  weekly schedules of heating zones, hot water and circulation as sensors (state, full schedule, next change)
+- **Time program editor**  -  edit schedules with standard HA controls: pick a weekday, then set the slot count and each slot's start/end time (and target temperature for heating zones). Times snap to the controller's 10-minute steps. Edits are collected and sent to the controller, 10 seconds after the last change
 
 ## Requirements
 
@@ -60,10 +62,18 @@ controlled over [ebusd](https://github.com/john30/ebusd) via MQTT.
 
 ## Services
 
-The integration exposes two diagnostic services:
+For automations: `set_quick_veto`, `cancel_quick_veto`, `set_away`, `cancel_away`,
+`hot_water_boost`, `set_cooling_for_days` and `cancel_cooling_for_days`, see
+[Services](https://signalkraft.com/ebusd-vaillant-component/services/).
+
+For troubleshooting:
 
 - `ebusd_vaillant.dump_mqtt_values`  -  returns all accumulated MQTT values as YAML
 - `ebusd_vaillant.record_topic_changes`  -  listens for `timeout` seconds and returns received topic values
+
+When you report an issue, attach the diagnostics download: **Settings > Devices &
+services > ebusd Vaillant**, three-dot menu, **Download diagnostics**. It holds the cached ebusd values
+and what the integration discovered from them; device serial numbers are removed.
 
 ## MQTT Mapping
 
@@ -72,3 +82,11 @@ See the [MQTT Mapping](https://signalkraft.com/ebusd-vaillant-component/mapping/
 ## Troubleshooting
 
 Check the [ebus setup & troubleshooting](https://signalkraft.com/ebusd-vaillant-component/ebusd/#troubleshooting) guide.
+
+## Forks
+
+Releases ship `ebusd_vaillant.zip` (`"zip_release": true` in `hacs.json`), so the
+Home Assistant marketplace can count downloads. A fork without that release
+asset can't be installed through HACS: set `"zip_release": false` and remove
+`"filename"` in your fork's `hacs.json`, and HACS installs from the repository
+instead.

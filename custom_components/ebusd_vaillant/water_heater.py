@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components import mqtt
@@ -17,11 +17,21 @@ from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_AWAY_MODE_DURATION, DEFAULT_AWAY_MODE_DURATION, DOMAIN
+from .const import (
+    CONF_AWAY_MODE_DURATION,
+    DEFAULT_AWAY_MODE_DURATION,
+    DOMAIN,
+    HWC_OPERATION_MODES,
+    MODE_VOCAB_DAY,
+    MODE_VOCAB_MANUAL,
+    hwc_loading,
+)
 from .coordinator import EbusdCoordinator
 from .device import build_device_info
-from .discovery import DiscoveredWaterHeater, TopicConfig, _get
+from .discovery import DiscoveredWaterHeater, TopicConfig, _get, mode_vocab_from_value
 from .entity_compat import NativeTemperatureMixin
+from .services import register_entity, unregister_entity
+from .writes import async_write_setpoint
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,10 +90,11 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         self._attr_min_temp = config.min_temp
         self._attr_max_temp = config.max_temp
         self._attr_target_temperature_step = config.temp_step
-        if config.sf_mode:
-            self._attr_operation_list = [*config.operation_modes, "boost"]
-        else:
-            self._attr_operation_list = config.operation_modes
+        # Learned from HwcOpMode values; discovery's guess until a value reveals it.
+        self._mode_vocab = config.mode_vocab
+        self._mode_vocab_observed = False
+        self._operation_modes = list(config.operation_modes)
+        self._update_operation_list()
         self._attr_current_operation: str | None = None
         self._attr_native_current_temperature: float | None = None
         self._attr_native_target_temperature: float | None = None
@@ -91,6 +102,8 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         self._holiday_end: str | None = None
         self._sf_mode: str | None = None
         self._raw_operation: str | None = None
+        self._run_data_statuscode: str | None = None
+        self._compressor_state: str | None = None
         self._unsubscribe: list[Any] = []
 
         features = (
@@ -112,10 +125,16 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
             await self._subscribe(self._config.holiday_end, self._handle_holiday_end)
         if self._config.sf_mode:
             await self._subscribe(self._config.sf_mode, self._handle_sf_mode)
+        if self._config.run_data_status:
+            await self._subscribe(self._config.run_data_status, self._handle_run_data_statuscode)
+        if self._config.compressor_state:
+            await self._subscribe(self._config.compressor_state, self._handle_compressor_state)
         self._seed_from_coordinator()
+        register_entity(self.hass, self)
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
+        unregister_entity(self.hass, self)
         for unsub in self._unsubscribe:
             unsub()
 
@@ -132,9 +151,33 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
             await self._subscribe(config.sf_mode, self._handle_sf_mode)
             if (v := self._coordinator.get_current_value(config.sf_mode)) is not None:
                 self._handle_sf_mode(v)
-            self._attr_operation_list = [*config.operation_modes, "boost"]
+        if config.run_data_status and not self._config.run_data_status:
+            await self._subscribe(config.run_data_status, self._handle_run_data_statuscode)
+            if (v := self._coordinator.get_current_value(config.run_data_status)) is not None:
+                self._handle_run_data_statuscode(v)
+        if config.compressor_state and not self._config.compressor_state:
+            await self._subscribe(config.compressor_state, self._handle_compressor_state)
+            if (v := self._coordinator.get_current_value(config.compressor_state)) is not None:
+                self._handle_compressor_state(v)
         self._config = config
+        if not self._mode_vocab_observed:
+            self._set_mode_vocab(config.mode_vocab)
+        self._update_operation_list()
         self.async_write_ha_state()
+
+    @callback
+    def _update_operation_list(self) -> None:
+        self._attr_operation_list = list(self._operation_modes)
+        if self._config.sf_mode:
+            self._attr_operation_list.append("boost")
+
+    @callback
+    def _set_mode_vocab(self, vocab: str) -> None:
+        if vocab == self._mode_vocab:
+            return
+        self._mode_vocab = vocab
+        self._operation_modes = list(HWC_OPERATION_MODES[vocab])
+        self._update_operation_list()
 
     def _seed_from_coordinator(self) -> None:
         if (v := self._coordinator.get_current_value(self._config.mode)) is not None:
@@ -155,6 +198,12 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         if self._config.sf_mode:
             if (v := self._coordinator.get_current_value(self._config.sf_mode)) is not None:
                 self._handle_sf_mode(v)
+        for cfg, handler in (
+            (self._config.run_data_status, self._handle_run_data_statuscode),
+            (self._config.compressor_state, self._handle_compressor_state),
+        ):
+            if cfg and (v := self._coordinator.get_current_value(cfg)) is not None:
+                handler(v)
 
     async def _subscribe(self, topic_cfg: TopicConfig, handler: Any) -> None:
         @callback
@@ -172,7 +221,25 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         self._unsubscribe.append(unsub)
 
     @callback
+    def _handle_run_data_statuscode(self, value: Any) -> None:
+        self._run_data_statuscode = str(value)
+
+    @callback
+    def _handle_compressor_state(self, value: Any) -> None:
+        self._compressor_state = str(value)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """``heating``: whether the heat pump loads the cylinder right now."""
+        if not (self._config.run_data_status or self._config.compressor_state):
+            return None
+        return {"heating": hwc_loading(self._compressor_state, self._run_data_statuscode)}
+
+    @callback
     def _handle_mode(self, value: str) -> None:
+        if (vocab := mode_vocab_from_value(value)) is not None:
+            self._mode_vocab_observed = True
+            self._set_mode_vocab(vocab)
         self._raw_operation = str(value)
         self._attr_current_operation = "boost" if self._sf_mode == "load" else self._raw_operation
 
@@ -248,6 +315,23 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         await self._write_holiday(self._config.holiday_start, _HOLIDAY_RESET)
         await self._write_holiday(self._config.holiday_end, _HOLIDAY_RESET)
 
+    async def async_set_away(self, start_date: date, end_date: date) -> None:
+        """Set the holiday period (the ebusd_vaillant.set_away service)."""
+        await self._write_holiday(self._config.holiday_start, start_date.strftime(_DATE_FMT))
+        await self._write_holiday(self._config.holiday_end, end_date.strftime(_DATE_FMT))
+
+    async def async_cancel_away(self) -> None:
+        """Clear the holiday period (the ebusd_vaillant.cancel_away service)."""
+        await self.async_turn_away_mode_off()
+
+    async def async_hot_water_boost(self, enable: bool = True) -> None:
+        """Load the cylinder once now, or stop it (the ebusd_vaillant.hot_water_boost service)."""
+        cfg = self._config.sf_mode
+        if cfg is None or cfg.write_topic is None:
+            self._warn_no_write("hot water boost")
+            return
+        await self._publish(cfg.write_topic, "load" if enable else "auto")
+
     async def async_set_temperature(self, **kwargs: Any) -> None:
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None:
@@ -256,7 +340,7 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
         if cfg.write_topic is None:
             self._warn_no_write("temperature")
             return
-        await mqtt.async_publish(self.hass, cfg.write_topic, str(temp))
+        await async_write_setpoint(self, cfg, temp)
 
     async def async_set_operation_mode(self, operation_mode: str) -> None:
         if operation_mode == "boost":
@@ -267,6 +351,9 @@ class EbusdWaterHeaterEntity(NativeTemperatureMixin, WaterHeaterEntity):
             return
         if self._config.sf_mode and self._config.sf_mode.write_topic and self._sf_mode == "load":
             await self._publish(self._config.sf_mode.write_topic, "auto")
+        if operation_mode in (MODE_VOCAB_DAY, MODE_VOCAB_MANUAL):
+            # Either spelling means manual: write the one the controller understands.
+            operation_mode = self._mode_vocab
         cfg = self._config.mode
         if cfg.write_topic is None:
             self._warn_no_write("operation mode")

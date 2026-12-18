@@ -5,7 +5,16 @@
         "state": {
           "auto": "Automatisch",
           "day": "Handmatig",
+          "manual": "Handmatig",
           "boost": "Boost"
+        }
+      }
+    },
+    "sensor": {
+      "ebusd_time_program": {
+        "state": {
+          "active": "Actief",
+          "inactive": "Inactief"
         }
       }
     }

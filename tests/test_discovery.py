@@ -6,7 +6,9 @@ from custom_components.ebusd_vaillant.discovery import (
     DiscoveredClimate,
     DiscoveredCoolTempLimit,
     DiscoveredFlowTempRange,
+    DiscoveredHwcLoading,
     DiscoveredSensor,
+    DiscoveredTimeProgram,
     DiscoveredWaterHeater,
     _analyze,
     _find_topic,
@@ -38,7 +40,9 @@ def test_entity_types_are_valid(data_file):
             | DiscoveredWaterHeater
             | DiscoveredSensor
             | DiscoveredFlowTempRange
-            | DiscoveredCoolTempLimit,
+            | DiscoveredCoolTempLimit
+            | DiscoveredHwcLoading
+            | DiscoveredTimeProgram,
         )
 
 

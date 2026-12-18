@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -36,6 +35,12 @@ from .const import (
     EBUSD_TO_HA_HVAC,
     HA_TO_EBUSD_COOLING,
     HA_TO_EBUSD_HVAC,
+    ZONE_SF_MODE_NONE,
+    ZONE_STATUS_PAUSED,
+    heat_pump_activity,
+    zone_away,
+    zone_boost,
+    zone_status,
 )
 from .coordinator import EbusdCoordinator
 from .device import build_device_info
@@ -44,9 +49,11 @@ from .discovery import (
     DiscoveredFlowTempRange,
     TopicConfig,
     _get,
+    mode_vocab_from_value,
 )
 from .entity_compat import NativeTemperatureMixin
-from .services import register_climate_entity, unregister_climate_entity
+from .services import register_entity, unregister_entity
+from .writes import async_write_setpoint
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,7 +93,7 @@ async def async_setup_entry(
                     )
                 else:
                     entity = EbusdClimateEntity(
-                        hass, e, coordinator, away_duration, quick_veto_duration, quick_veto_temp
+                        hass, e, away_duration, quick_veto_duration, quick_veto_temp
                     )
                     entities_by_name[e.name] = entity
                     new.append(entity)
@@ -113,14 +120,12 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         self,
         hass: HomeAssistant,
         config: DiscoveredClimate,
-        coordinator: EbusdCoordinator,
         away_duration: int = DEFAULT_AWAY_MODE_DURATION,
         quick_veto_duration: int = DEFAULT_QUICK_VETO_DURATION,
         quick_veto_temp: float = DEFAULT_QUICK_VETO_TEMP,
     ) -> None:
         self.hass = hass
         self._config = config
-        self._coordinator = coordinator
         self._away_duration = away_duration
         self._quick_veto_duration = quick_veto_duration
         self._quick_veto_temp = quick_veto_temp
@@ -147,9 +152,16 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
 
         self._heating_mode: str | None = None
         self._cooling_mode: str | None = None
+        # Learned from OpMode values; discovery's guess until a value reveals it.
+        self._mode_vocab = config.mode_vocab
+        self._mode_vocab_observed = False
 
         self._run_data_statuscode: str | None = None
+        self._compressor_state: str | None = None
         self._hc_statuscode: str | None = None
+        self._zone_status: str | None = None
+        self._sf_mode: str | None = None
+        self._effective_target: float | None = None
 
         features = (
             ClimateEntityFeature.TURN_ON
@@ -165,15 +177,7 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         self._unsubscribe: dict[Any, Any] = {}
 
     async def async_added_to_hass(self) -> None:
-        register_climate_entity(self.hass, self)
-        zone = f"Z{self._config.zone}"
-        self.async_on_remove(
-            self._coordinator.observe(
-                self._config.device_id,
-                (zone + "Status", zone + "ActualRoomTempDesired"),
-                self._zone_changed,
-            )
-        )
+        register_entity(self.hass, self)
         await self._subscribe(self._config.mode, self._handle_mode)
         if self._config.mode_cooling:
             await self._subscribe(self._config.mode_cooling, self._handle_cooling_mode)
@@ -199,11 +203,19 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             )
         if self._config.run_data_status:
             await self._subscribe(self._config.run_data_status, self._handle_run_data_statuscode)
+        if self._config.compressor_state:
+            await self._subscribe(self._config.compressor_state, self._handle_compressor_state)
         if self._config.hc_status:
             await self._subscribe(self._config.hc_status, self._handle_hc_statuscode)
+        if self._config.zone_status:
+            await self._subscribe(self._config.zone_status, self._handle_zone_status)
+        if self._config.effective_target:
+            await self._subscribe(self._config.effective_target, self._handle_effective_target)
+        if self._config.sf_mode:
+            await self._subscribe(self._config.sf_mode, self._handle_sf_mode)
 
     async def async_will_remove_from_hass(self) -> None:
-        unregister_climate_entity(self.hass, self)
+        unregister_entity(self.hass, self)
         for unsub in self._unsubscribe.values():
             unsub()
 
@@ -243,17 +255,34 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             val = coordinator.get_current_value(config.run_data_status)
             if val is not None:
                 self._handle_run_data_statuscode(val)
+        if config.compressor_state and not self._config.compressor_state:
+            await self._subscribe(config.compressor_state, self._handle_compressor_state)
+            val = coordinator.get_current_value(config.compressor_state)
+            if val is not None:
+                self._handle_compressor_state(val)
         if config.hc_status and not self._config.hc_status:
             await self._subscribe(config.hc_status, self._handle_hc_statuscode)
             val = coordinator.get_current_value(config.hc_status)
             if val is not None:
                 self._handle_hc_statuscode(val)
+        if config.sf_mode and not self._config.sf_mode:
+            await self._subscribe(config.sf_mode, self._handle_sf_mode)
+            val = coordinator.get_current_value(config.sf_mode)
+            if val is not None:
+                self._handle_sf_mode(val)
+        if config.effective_target and not self._config.effective_target:
+            await self._subscribe(config.effective_target, self._handle_effective_target)
+            val = coordinator.get_current_value(config.effective_target)
+            if val is not None:
+                self._handle_effective_target(val)
         if config.mode_cooling and not self._config.mode_cooling:
             await self._subscribe(config.mode_cooling, self._handle_cooling_mode)
             val = coordinator.get_current_value(config.mode_cooling)
             if val is not None:
                 self._handle_cooling_mode(val)
         self._attr_hvac_modes = [_HA_HVAC_MODE[m] for m in config.hvac_modes if m in _HA_HVAC_MODE]
+        if not self._mode_vocab_observed:
+            self._mode_vocab = config.mode_vocab
         self._config = config
         self.async_write_ha_state()
 
@@ -270,56 +299,21 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
                 self.async_write_ha_state()
 
         unsub = await mqtt.async_subscribe(self.hass, topic_cfg.read_topic, _wrap)
-        # A higher-priority target can replace a passive fallback after discovery.
-        previous = self._unsubscribe.get(handler)
-        if previous:
+        if previous := self._unsubscribe.get(handler):
             previous()
         self._unsubscribe[handler] = unsub
 
     @callback
-    def _zone_changed(self) -> None:
-        self._attr_hvac_action = self._determine_hvac_action()
-        self.async_write_ha_state()
-
-    def _effective_target(self) -> float | None:
-        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
-            return None
-        value = self._coordinator.zone_value(self._config, "ActualRoomTempDesired")
-        try:
-            target = float(value)
-        except TypeError, ValueError:
-            return None
-        return target if math.isfinite(target) and target > 0 else None
-
-    @property
-    def native_target_temperature(self) -> float | None:
-        # Readback alone must never enable a new write or replace a heat/cool range.
-        if not self._config.target_temperature:
-            return super().native_target_temperature
-        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
-            return None
-        return self._effective_target() or super().native_target_temperature
-
-    target_temperature = native_target_temperature
-
-    @property
-    def extra_state_attributes(self) -> dict[str, str | float]:
-        status = self._coordinator.zone_status(self._config)
-        attrs: dict[str, str | float] = {"zone_status": status} if status else {}
-        if not self._config.target_temperature and (target := self._effective_target()) is not None:
-            attrs["effective_target_celsius"] = target
-        return attrs
-
-    @callback
     def _determine_hvac_action(self) -> HVACAction:
-        """Derive hvac_action from current mode, run data status, and per-zone Hc{n}Status."""
+        """Derive hvac_action from current mode, heat pump state, and per-zone Hc{n}Status."""
         if self._attr_hvac_mode == HVACMode.OFF:
             return HVACAction.OFF
-        if self._coordinator.zone_status(self._config) in {"off", "ventilation"}:
+        if self._zone_status in ZONE_STATUS_PAUSED:
             return HVACAction.IDLE
 
-        global_heating = self._run_data_statuscode in _STAT_HVAC_ACTION_HEATING
-        global_cooling = self._run_data_statuscode in _STAT_HVAC_ACTION_COOLING
+        global_heating, global_cooling = heat_pump_activity(
+            self._compressor_state, self._run_data_statuscode
+        )
 
         if self._hc_statuscode is not None:
             # Hc{n}Status=1 means this circuit is contributing; 0 means idle for this zone
@@ -336,6 +330,10 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             if global_cooling:
                 return HVACAction.COOLING
 
+        if self._run_data_statuscode is not None or self._compressor_state is not None:
+            # The heat pump reports its state, and it neither heats nor cools the zones.
+            return HVACAction.IDLE
+        # No heat pump state known: guess from the mode.
         if self._attr_hvac_mode == HVACMode.HEAT:
             return HVACAction.HEATING
         if self._attr_hvac_mode == HVACMode.COOL:
@@ -344,14 +342,28 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             return HVACAction.IDLE
         return HVACAction.OFF
 
+    def _heating_value(self, ha_mode: str) -> str:
+        return HA_TO_EBUSD_HVAC[self._mode_vocab][ha_mode]
+
+    def _cooling_value(self, ha_mode: str) -> str:
+        return HA_TO_EBUSD_COOLING[self._mode_vocab][ha_mode]
+
+    @callback
+    def _learn_mode_vocab(self, value: str) -> None:
+        if (vocab := mode_vocab_from_value(value)) is not None:
+            self._mode_vocab_observed = True
+            self._mode_vocab = vocab
+
     @callback
     def _handle_mode(self, value: str) -> None:
+        self._learn_mode_vocab(value)
         self._heating_mode = str(value)
         self._attr_hvac_mode = self._compute_hvac_mode()
         self._attr_hvac_action = self._determine_hvac_action()
 
     @callback
     def _handle_cooling_mode(self, value: str) -> None:
+        self._learn_mode_vocab(value)
         self._cooling_mode = str(value)
         self._attr_hvac_mode = self._compute_hvac_mode()
         self._attr_hvac_action = self._determine_hvac_action()
@@ -359,11 +371,11 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
     def _compute_hvac_mode(self) -> HVACMode:
         """Combine the heating and cooling op-mode topics into one HVAC mode.
 
-        An active cooling mode (``day`` = manual) wins over the heating mode;
+        An active cooling mode (``day``/``manual``) wins over the heating mode;
         otherwise the heating mode decides.  A scheduled cooling mode (``auto``)
         only surfaces as auto when heating is off.
         """
-        if self._cooling_mode == "day":
+        if self._cooling_mode in ("day", "manual"):
             return HVACMode.COOL
         if self._heating_mode is not None:
             mode = _HA_HVAC_MODE.get(EBUSD_TO_HA_HVAC.get(self._heating_mode, "off"), HVACMode.OFF)
@@ -380,9 +392,57 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         self._attr_hvac_action = self._determine_hvac_action()
 
     @callback
+    def _handle_compressor_state(self, value: Any) -> None:
+        self._compressor_state = str(value)
+        self._attr_hvac_action = self._determine_hvac_action()
+
+    @callback
     def _handle_hc_statuscode(self, value: Any) -> None:
         self._hc_statuscode = str(value)
         self._attr_hvac_action = self._determine_hvac_action()
+
+    @callback
+    def _handle_zone_status(self, value: Any) -> None:
+        self._zone_status = zone_status(value)
+        self._attr_hvac_action = self._determine_hvac_action()
+
+    @callback
+    def _handle_sf_mode(self, value: Any) -> None:
+        self._sf_mode = str(value).strip().lower()
+
+    @callback
+    def _handle_effective_target(self, value: Any) -> None:
+        try:
+            target = float(value)
+        except TypeError, ValueError:
+            return
+        self._effective_target = target if target > 0 else None
+
+    def _effective(self) -> float | None:
+        """The target the zone works with now, None while it is off or paused."""
+        if self._attr_hvac_mode == HVACMode.OFF or self._zone_status in ZONE_STATUS_PAUSED:
+            return None
+        return self._effective_target
+
+    @property
+    def native_target_temperature(self) -> float | None:
+        # In auto mode Z{n}DayTemp is not what the zone heats to (the time program
+        # or a quick veto decide): show the effective target when there is one.
+        if self._config.target_temperature and (effective := self._effective()) is not None:
+            return effective
+        return self._attr_native_target_temperature
+
+    target_temperature = native_target_temperature
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        attrs: dict[str, Any] = {}
+        if self._zone_status is not None:
+            attrs["zone_status"] = self._zone_status
+        if self._config.effective_target and not self._config.target_temperature:
+            # Range mode: the effective target has no place in the range.
+            attrs["effective_target_temperature"] = self._effective()
+        return attrs or None
 
     @callback
     def _handle_current_temp(self, value: Any) -> None:
@@ -432,10 +492,13 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
     def preset_mode(self) -> str | None:
         if not (self._attr_supported_features & ClimateEntityFeature.PRESET_MODE):
             return None
-        status = self._coordinator.zone_status(self._config)
-        if status is not None:
-            return {"veto": PRESET_BOOST, "holidayaway": PRESET_AWAY}.get(status, PRESET_NONE)
-        if self._quick_veto_end_date and self._quick_veto_end_time:
+        boost = zone_boost(self._zone_status, self._sf_mode)
+        if boost:
+            return PRESET_BOOST
+        away = zone_away(self._zone_status)
+        if away is not None:
+            return PRESET_AWAY if away else PRESET_NONE
+        if boost is None and self._quick_veto_end_date and self._quick_veto_end_time:
             try:
                 veto_end = datetime.strptime(
                     f"{self._quick_veto_end_date} {self._quick_veto_end_time}",
@@ -478,6 +541,12 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         await self._publish(cfg.write_topic, payload)
 
     async def _cancel_quick_veto(self) -> None:
+        sf = self._config.sf_mode
+        if sf and sf.write_topic:
+            # Ends the quick veto right away; the controller ignores a zero duration
+            # and a past end date for 30 minutes.
+            await self._publish(sf.write_topic, ZONE_SF_MODE_NONE)
+            return
         if self._config.quick_veto_duration and self._config.quick_veto_duration.write_topic:
             await self._publish(self._config.quick_veto_duration.write_topic, "0")
         if self._config.quick_veto_end_date and self._config.quick_veto_end_date.write_topic:
@@ -493,6 +562,7 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         current = self.preset_mode
         if current == PRESET_BOOST and preset_mode != PRESET_BOOST:
             await self._cancel_quick_veto()
+            await self._read_back_zone()
         if preset_mode == PRESET_BOOST and current != PRESET_BOOST:
             # Boost = start a quick veto at the configured quick-veto temperature for
             # the configured duration, the same write path as the Quick Veto switch.
@@ -522,20 +592,20 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
             # select manual cooling (day) on the separate cooling op-mode topic.
             if self._heating_mode == "off":
                 await self._write_mode(self._config.mode, "auto")
-            await self._write_mode(self._config.mode_cooling, HA_TO_EBUSD_COOLING["cool"])
+            await self._write_mode(self._config.mode_cooling, self._cooling_value("cool"))
             return
         if hvac_mode == HVACMode.HEAT:
-            await self._write_mode(self._config.mode, HA_TO_EBUSD_HVAC["heat"])
+            await self._write_mode(self._config.mode, self._heating_value("heat"))
             return
         if hvac_mode == HVACMode.AUTO:
-            await self._write_mode(self._config.mode, HA_TO_EBUSD_HVAC["auto"])
+            await self._write_mode(self._config.mode, self._heating_value("auto"))
             if self._config.mode_cooling is not None:
-                await self._write_mode(self._config.mode_cooling, HA_TO_EBUSD_COOLING["auto"])
+                await self._write_mode(self._config.mode_cooling, self._cooling_value("auto"))
             return
         if hvac_mode == HVACMode.OFF:
-            await self._write_mode(self._config.mode, HA_TO_EBUSD_HVAC["off"])
+            await self._write_mode(self._config.mode, self._heating_value("off"))
             if self._config.mode_cooling is not None:
-                await self._write_mode(self._config.mode_cooling, HA_TO_EBUSD_COOLING["off"])
+                await self._write_mode(self._config.mode_cooling, self._cooling_value("off"))
             return
         self._warn_no_write(f"HVAC mode {hvac_mode}", self._config.mode)
 
@@ -560,26 +630,63 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         today = date.today()
         await self._write_cooling_dates(today, today + timedelta(days=duration_days))
         if self._config.mode_cooling is not None:
-            await self._write_mode(self._config.mode_cooling, HA_TO_EBUSD_COOLING["cool"])
+            await self._write_mode(self._config.mode_cooling, self._cooling_value("cool"))
 
     async def async_cancel_cooling_for_days(self) -> None:
         """Cancel the cooling season window by writing past dates."""
         past = date(2019, 1, 1)
         await self._write_cooling_dates(past, past)
         if self._config.mode_cooling is not None:
-            await self._write_mode(self._config.mode_cooling, HA_TO_EBUSD_COOLING["off"])
+            await self._write_mode(self._config.mode_cooling, self._cooling_value("off"))
 
-    async def _publish_quick_veto(self, temp: float) -> None:
+    async def async_set_quick_veto(
+        self, temperature: float, duration_hours: float | None = None
+    ) -> None:
+        """Start a quick veto (the ebusd_vaillant.set_quick_veto service)."""
+        await self._publish_quick_veto(temperature, duration_hours)
+
+    async def async_cancel_quick_veto(self) -> None:
+        """End a running quick veto (the ebusd_vaillant.cancel_quick_veto service)."""
+        await self._cancel_quick_veto()
+        await self._read_back_zone()
+
+    async def async_set_away(self, start_date: date, end_date: date) -> None:
+        """Set the holiday period (the ebusd_vaillant.set_away service)."""
+        await self._write_holiday(self._config.holiday_start, start_date.strftime(_DATE_FMT))
+        await self._write_holiday(self._config.holiday_end, end_date.strftime(_DATE_FMT))
+
+    async def async_cancel_away(self) -> None:
+        """Clear the holiday period (the ebusd_vaillant.cancel_away service)."""
+        await self._write_holiday(self._config.holiday_start, _HOLIDAY_RESET)
+        await self._write_holiday(self._config.holiday_end, _HOLIDAY_RESET)
+
+    async def _publish_quick_veto(self, temp: float, duration: float | None = None) -> None:
         qv = self._config.quick_veto_temp
         if qv and qv.write_topic:
-            await self._publish(qv.write_topic, str(temp))
+            # Writing the quick veto temperature starts it, even when it is unchanged.
+            await async_write_setpoint(self, qv, temp, skip_unchanged=False)
         else:
             self._warn_no_write("quick veto temperature", qv)
         qd = self._config.quick_veto_duration
         if qd and qd.write_topic:
-            await self._publish(qd.write_topic, str(self._quick_veto_duration))
+            hours = self._quick_veto_duration if duration is None else duration
+            await self._publish(qd.write_topic, f"{hours:g}")
         else:
             self._warn_no_write("quick veto duration", qd)
+        await self._read_back_zone()
+
+    async def _read_back_zone(self) -> None:
+        """Read the zone state once after a change, instead of waiting for the next poll."""
+        cfgs = [
+            self._config.zone_status if self._config.has_zone_status else None,
+            self._config.sf_mode,
+            self._config.effective_target,
+            self._config.quick_veto_end_date,
+            self._config.quick_veto_end_time,
+        ]
+        for cfg in cfgs:
+            if cfg is not None:
+                await self._publish(f"{cfg.read_topic}/get", "")
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if ATTR_TEMPERATURE in kwargs and self._config.target_temperature:
@@ -590,7 +697,7 @@ class EbusdClimateEntity(NativeTemperatureMixin, ClimateEntity):
         if high is not None and self._config.target_temperature_high:
             cfg = self._config.target_temperature_high
             if cfg.write_topic:
-                await self._publish(cfg.write_topic, str(high))
+                await async_write_setpoint(self, cfg, high)
             else:
                 self._warn_no_write("target temperature", cfg)
         if low is not None and self._config.target_temperature_low:
@@ -719,6 +826,6 @@ class EbusdFlowTempRangeEntity(_EbusdSetpointBase):
         low = kwargs.get("target_temp_low")
         high = kwargs.get("target_temp_high")
         if low is not None and self._config.min_flow_temp.write_topic:
-            await mqtt.async_publish(self.hass, self._config.min_flow_temp.write_topic, str(low))
+            await async_write_setpoint(self, self._config.min_flow_temp, low)
         if high is not None and self._config.max_flow_temp.write_topic:
-            await mqtt.async_publish(self.hass, self._config.max_flow_temp.write_topic, str(high))
+            await async_write_setpoint(self, self._config.max_flow_temp, high)
